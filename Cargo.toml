@@ -11,7 +11,8 @@ repository = "https://github.com/maxmaster55/openui-weaver"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# `deny`, not `forbid`, so weaver-overlay's Wayland module alone can allow it.
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
