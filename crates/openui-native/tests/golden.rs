@@ -12,12 +12,11 @@ fn render(src: &str) -> tiny_skia::Pixmap {
     let result = parse(src, library());
     let issues: Vec<_> = result.errors.iter().filter(|i| i.component != "Bogus").collect();
     assert!(issues.is_empty(), "case does not parse cleanly: {issues:?}");
-    let s = Surface::new(library(), result, WIDTH, Box::new(NoTools), false).expect("Inter is installed");
+    let mut s = Surface::new(library(), result, WIDTH, Box::new(NoTools), false).expect("Inter is installed");
     let mut pm = tiny_skia::Pixmap::new(WIDTH as u32 + 32, s.height().ceil() as u32 + 32).expect("non-empty");
     // OpenUI's dark page background (`--openui-background`, #0a0a0a).
     pm.fill(tiny_skia::Color::from_rgba8(10, 10, 10, 255));
-    let frame = s.frame(None).expect("renders");
-    pm.draw_pixmap(16, 16, frame.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    s.draw(&mut pm.as_mut(), tiny_skia::Transform::from_translate(16.0, 16.0), 1.0).expect("renders");
     pm
 }
 

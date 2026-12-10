@@ -7,6 +7,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use openui_lang::parser::StreamParser;
+use openui_lang::runtime::ActionEvent;
+use openui_native::node::Hit;
 use openui_native::{library, Key, NoTools, Surface};
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
@@ -49,21 +51,17 @@ impl Stream {
     }
 }
 
-fn page(surface: &Surface, height: u32) -> Result<Pixmap, String> {
-    let width = (WIDTH + 2.0 * MARGIN) as u32;
-    let mut pm = Pixmap::new(width, height).ok_or("empty page")?;
-    pm.fill(tiny_skia::Color::from_rgba8(10, 10, 10, 255));
-    let frame = surface.frame(None)?;
-    pm.draw_pixmap(MARGIN as i32, MARGIN as i32, frame.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
-    Ok(pm)
+/// The page behind the surface.
+fn page() -> tiny_skia::Color {
+    tiny_skia::Color::from_rgba8(10, 10, 10, 255)
 }
 
-fn headless(path: &str) -> Result<(), String> {
-    const FPS: u16 = 25;
-    let dt = 1.0 / f64::from(FPS);
+/// The scripted run the GIF shows: the reply streams and settles, then a user
+/// types a follow-up and presses Send. `frame` sees the surface once per
+/// frame; returns what Send emitted.
+fn script(dt: f64, mut frame: impl FnMut(&mut Surface) -> Result<(), String>) -> Result<Vec<ActionEvent>, String> {
     let mut stream = Stream::new();
     let mut surface = Surface::new(library(), stream.next(), WIDTH, Box::new(NoTools), true)?;
-    let mut frames = Vec::new();
     let mut since_chunk = 0.0;
     while !stream.done() {
         since_chunk += dt;
@@ -72,62 +70,84 @@ fn headless(path: &str) -> Result<(), String> {
             surface.update(stream.next());
         }
         surface.advance(dt);
-        frames.push(surface.clone_frame()?);
+        frame(&mut surface)?;
     }
-    let mut rest = 0;
-    while surface.advance(dt) || rest < FPS {
-        rest += 1;
-        frames.push(surface.clone_frame()?);
+    let mut rest = 0.0;
+    while surface.advance(dt) || rest < 1.0 {
+        rest += dt;
+        frame(&mut surface)?;
     }
-    // Then a user types a follow-up and presses Send, so the GIF shows interaction.
-    let (x, y) = surface.centre_of(|h| matches!(h, openui_native::node::Hit::Edit(_))).ok_or("no input in the demo reply")?;
+    let (x, y) = centre_of(&surface, |h| matches!(h, Hit::Edit(_))).ok_or("no input in the demo reply")?;
     surface.press(x, y);
     for c in "why Tuesday?".chars() {
         surface.key(Key::Char(c));
         for _ in 0..2 {
             surface.advance(dt);
-            frames.push(surface.clone_frame()?);
+            frame(&mut surface)?;
         }
     }
-    let (x, y) = surface.centre_of(|h| matches!(h, openui_native::node::Hit::Button { label, .. } if label == "Send")).ok_or("no Send button")?;
-    for e in surface.press(x, y) {
+    let (x, y) = centre_of(&surface, |h| matches!(h, Hit::Button { label, .. } if label == "Send")).ok_or("no Send button")?;
+    let sent = surface.press(x, y);
+    let mut rest = 0.0;
+    while rest < 1.0 {
+        rest += dt;
+        surface.advance(dt);
+        frame(&mut surface)?;
+    }
+    Ok(sent)
+}
+
+/// Encodes frames as they are drawn. A frame equal to the one before only
+/// lengthens that one's delay, so still stretches cost nothing.
+fn headless(path: &str) -> Result<(), String> {
+    const FPS: u16 = 25;
+    let dt = 1.0 / f64::from(FPS);
+    // The canvas size must be fixed before the first frame: a cheap layout-only pass finds it.
+    let mut tallest: f64 = 0.0;
+    script(dt, |s| {
+        tallest = tallest.max(s.height());
+        Ok(())
+    })?;
+    let (width, height) = ((WIDTH + 2.0 * MARGIN) as u16, (tallest.ceil() + 2.0 * MARGIN) as u16);
+    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut enc = gif::Encoder::new(file, width, height, &[]).map_err(|e| e.to_string())?;
+    enc.set_repeat(gif::Repeat::Infinite).map_err(|e| e.to_string())?;
+    let mut canvas = Pixmap::new(u32::from(width), u32::from(height)).ok_or("empty canvas")?;
+    let mut held: Option<(Vec<u8>, u16)> = None;
+    let (mut drawn, mut written) = (0, 0);
+    let mut write = |rgba: &mut Vec<u8>, delay: u16| -> Result<(), String> {
+        let mut frame = gif::Frame::from_rgba_speed(width, height, rgba, 10);
+        frame.delay = delay;
+        written += 1;
+        enc.write_frame(&frame).map_err(|e| e.to_string())
+    };
+    let sent = script(dt, |s| {
+        canvas.fill(page());
+        s.draw(&mut canvas.as_mut(), tiny_skia::Transform::from_translate(MARGIN as f32, MARGIN as f32), 1.0)?;
+        drawn += 1;
+        match &mut held {
+            Some((rgba, delay)) if rgba.as_slice() == canvas.data() => *delay += 100 / FPS,
+            _ => {
+                if let Some((mut rgba, delay)) = held.replace((canvas.data().to_vec(), 100 / FPS)) {
+                    write(&mut rgba, delay)?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if let Some((mut rgba, delay)) = held {
+        write(&mut rgba, delay)?;
+    }
+    for e in sent {
         println!("event: {} {:?}", e.kind, e.message);
     }
-    for _ in 0..FPS {
-        surface.advance(dt);
-        frames.push(surface.clone_frame()?);
-    }
-    let height = frames.iter().map(|f| f.0).fold(0.0, f64::max).ceil() as u32 + 2 * MARGIN as u32;
-    let width = (WIDTH + 2.0 * MARGIN) as u16;
-    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut enc = gif::Encoder::new(file, width, height as u16, &[]).map_err(|e| e.to_string())?;
-    enc.set_repeat(gif::Repeat::Infinite).map_err(|e| e.to_string())?;
-    for (_, pm) in &frames {
-        let mut canvas = Pixmap::new(u32::from(width), height).ok_or("empty canvas")?;
-        canvas.fill(tiny_skia::Color::from_rgba8(10, 10, 10, 255));
-        canvas.draw_pixmap(MARGIN as i32, MARGIN as i32, pm.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
-        let mut rgba = canvas.take();
-        let mut frame = gif::Frame::from_rgba_speed(width, height as u16, &mut rgba, 10);
-        frame.delay = 100 / FPS;
-        enc.write_frame(&frame).map_err(|e| e.to_string())?;
-    }
-    println!("{path}: {} frames, {width}x{height}", frames.len());
+    println!("{path}: {drawn} frames drawn, {written} written, {width}x{height}");
     Ok(())
 }
 
-trait Capture {
-    fn clone_frame(&self) -> Result<(f64, Pixmap), String>;
-    fn centre_of(&self, pick: impl Fn(&openui_native::node::Hit) -> bool) -> Option<(f64, f64)>;
-}
-
-impl Capture for Surface {
-    fn clone_frame(&self) -> Result<(f64, Pixmap), String> {
-        Ok((self.height(), self.frame(None)?))
-    }
-    fn centre_of(&self, pick: impl Fn(&openui_native::node::Hit) -> bool) -> Option<(f64, f64)> {
-        let (_, r) = self.hits().into_iter().find(|(h, _)| pick(h))?;
-        Some((r.x + r.width / 2.0, r.y + r.height / 2.0))
-    }
+fn centre_of(surface: &Surface, pick: impl Fn(&Hit) -> bool) -> Option<(f64, f64)> {
+    let (_, r) = surface.hits().into_iter().find(|(h, _)| pick(h))?;
+    Some((r.x + r.width / 2.0, r.y + r.height / 2.0))
 }
 
 /// Before the window exists there is nothing to draw into.
@@ -145,6 +165,8 @@ struct Running {
     next_chunk: Instant,
     last_frame: Instant,
     cursor: (f64, f64),
+    /// Window-sized, reused while the window keeps its size.
+    device: Option<Pixmap>,
 }
 
 impl Running {
@@ -159,7 +181,7 @@ impl Running {
         let width = window.inner_size().width as f64 / window.scale_factor() - 2.0 * MARGIN;
         let surface = Surface::new(library(), stream.next(), width, Box::new(NoTools), true)?;
         let now = Instant::now();
-        Ok(Running { window, buffer, surface, stream, next_chunk: now + CHUNK_EVERY, last_frame: now, cursor: (0.0, 0.0) })
+        Ok(Running { window, buffer, surface, stream, next_chunk: now + CHUNK_EVERY, last_frame: now, cursor: (0.0, 0.0), device: None })
     }
 
     fn redraw(&mut self) -> Result<bool, String> {
@@ -174,9 +196,14 @@ impl Running {
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return Ok(moving) };
         self.buffer.resize(w, h).map_err(|e| e.to_string())?;
         let scale = self.window.scale_factor() as f32;
-        let logical = page(&self.surface, (f64::from(size.height) / f64::from(scale)).ceil() as u32)?;
-        let mut device = Pixmap::new(size.width, size.height).ok_or("empty window")?;
-        device.draw_pixmap(0, 0, logical.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::from_scale(scale, scale), None);
+        let device = match self.device.take() {
+            Some(d) if (d.width(), d.height()) == (size.width, size.height) => d,
+            _ => Pixmap::new(size.width, size.height).ok_or("empty window")?,
+        };
+        let device = self.device.insert(device);
+        device.fill(page());
+        let at = tiny_skia::Transform::from_scale(scale, scale).pre_translate(MARGIN as f32, MARGIN as f32);
+        self.surface.draw(&mut device.as_mut(), at, 1.0)?;
         let mut buf = self.buffer.buffer_mut().map_err(|e| e.to_string())?;
         for (dst, px) in buf.iter_mut().zip(device.pixels()) {
             *dst = (u32::from(px.red()) << 16) | (u32::from(px.green()) << 8) | u32::from(px.blue());
@@ -191,7 +218,11 @@ impl Running {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => self.surface.resize(f64::from(size.width) / scale - 2.0 * MARGIN),
-            WindowEvent::CursorMoved { position, .. } => self.cursor = (position.x / scale - MARGIN, position.y / scale - MARGIN),
+            // Nothing draws hover, so a pointer move only records where a press would land.
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x / scale - MARGIN, position.y / scale - MARGIN);
+                return Ok(());
+            }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 for e in self.surface.press(self.cursor.0, self.cursor.1) {
                     println!("event: {} {:?} form={:?}", e.kind, e.message, e.form_name);

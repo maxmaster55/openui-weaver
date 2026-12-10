@@ -11,14 +11,14 @@ Pipeline:
 5. **Rasterise.** `resvg`/`tiny-skia` turn the SVG into a premultiplied RGBA `Pixmap`.
 
 Motion uses `weave-motion` springs:
-- **Reveals and UI movement:** a 300 ms spring. Streamed-in components reveal with no bounce. Things that move (an open Select, a tab switch) get a slight bounce.
+- **Reveals and UI movement:** a 300 ms critically damped spring (no bounce), shared with weaver-overlay through `openui_native::motion`.
 - **Count-ups and chart values:** a critically damped spring that arrives in about 750 ms and never overshoots. A test checks this.
 
 ```rust
 let mut parser = openui_lang::parser::StreamParser::new(openui_native::library());
 let mut s = openui_native::Surface::new(openui_native::library(), parser.push(chunk, false), 480.0, Box::new(openui_native::NoTools), true)?;
 s.update(parser.push(next, true));         // streaming: user input and running springs survive
-while s.advance(1.0 / 60.0) { /* present s.frame(None)? */ }
+while s.advance(1.0 / 60.0) { s.draw(&mut window.as_mut(), at, 1.0)?; } // redrawn only when something changed
 for e in s.press(x, y) { /* e.kind == "continue_conversation" → send e.message */ }
 s.key(openui_native::Key::Char('a'));      // typed into the focused Input/TextArea
 ```

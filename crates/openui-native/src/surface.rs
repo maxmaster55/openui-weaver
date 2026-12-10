@@ -8,7 +8,7 @@ use openui_lang::parser::{IssueCode, ParseResult};
 use openui_lang::runtime::{ActionEvent, Runtime, ToolProvider};
 use openui_lang::value::{Element, Value};
 use resvg::usvg;
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::{Pixmap, PixmapMut, PixmapPaint, Transform};
 use weaver_layout::{AnimatedLayout, Rect};
 use weaver_motion::Animated;
 
@@ -108,6 +108,10 @@ pub struct Surface {
     /// Components the host draws itself, left out of the surface.
     host: &'static [&'static str],
     placed: Placed,
+    /// The last rasterised frame; its buffer is reused at the same size.
+    raster: Option<Pixmap>,
+    /// `raster` no longer shows the current layout and springs.
+    dirty: bool,
 }
 
 /// Unknown components always show; other issues only once the reply is complete,
@@ -148,6 +152,8 @@ impl Surface {
             issues,
             host: &[],
             placed: Placed::new(Node::group(weaver_layout::Style::column(), Vec::new()), width),
+            raster: None,
+            dirty: true,
         };
         s.relayout();
         Ok(s)
@@ -158,9 +164,11 @@ impl Surface {
     pub fn update(&mut self, result: ParseResult) {
         self.issues = issues(&result);
         self.runtime = Runtime::mount(result, self.library, &[], self.tools.as_mut());
-        for e in self.edits.clone() {
+        let edits = std::mem::take(&mut self.edits);
+        for e in &edits {
             self.apply(e);
         }
+        self.edits = edits;
         self.relayout();
     }
 
@@ -202,12 +210,12 @@ impl Surface {
         m.numbers.iter().find(|(k, _)| k.ends_with(key_suffix)).map(|(_, a)| a.value())
     }
 
-    fn apply(&mut self, e: Edit) {
+    fn apply(&mut self, e: &Edit) {
         match e {
             Edit::Field { form, component, name, value } => {
-                self.runtime.set_field(form.as_deref(), component, &name, value, self.tools.as_mut())
+                self.runtime.set_field(form.as_deref(), component, name, value.clone(), self.tools.as_mut())
             }
-            Edit::State { name, value } => self.runtime.set(&name, value, self.tools.as_mut()),
+            Edit::State { name, value } => self.runtime.set(name, value.clone(), self.tools.as_mut()),
         }
     }
 
@@ -216,8 +224,8 @@ impl Surface {
             Some(target) => Edit::State { name: target.clone(), value },
             None => Edit::Field { form: field.form.clone(), component: field.component, name: field.name.clone(), value },
         };
-        self.edits.push(edit.clone());
-        self.apply(edit);
+        self.apply(&edit);
+        self.edits.push(edit);
     }
 
     fn value(&self, field: &Field) -> Value {
@@ -242,6 +250,7 @@ impl Surface {
         let root = Node::group(weaver_layout::Style::column().width(self.width).gap(crate::theme::SPACE_M), kids);
         let targets = std::mem::take(&mut b.targets);
         self.placed = Placed::new(root, self.width);
+        self.dirty = true;
         if let Some(m) = &mut self.motion {
             let keyed = self.placed.keyed();
             for (k, _) in &keyed {
@@ -267,6 +276,8 @@ impl Surface {
         }
         if counting {
             self.relayout();
+        } else if moving {
+            self.dirty = true;
         }
         moving || counting
     }
@@ -374,19 +385,37 @@ impl Surface {
         self.relayout();
     }
 
-    /// The current frame, `background` filling it when given.
-    pub fn frame(&self, background: Option<&str>) -> Result<Pixmap, String> {
-        let (w, h) = (self.width.ceil() as u32, self.height().ceil().max(1.0) as u32);
-        let mut pm = Pixmap::new(w.max(1), h).ok_or("surface has no area")?;
-        if let Some(bg) = background {
-            pm.fill(parse_hex(bg)?);
+    /// The current frame, transparent around the components. It is
+    /// rasterised again only when layout or a spring changed since the last
+    /// call; otherwise this returns the cached pixmap.
+    pub fn raster(&mut self) -> Result<&Pixmap, String> {
+        let (w, h) = (self.width.ceil().max(1.0) as u32, self.height().ceil().max(1.0) as u32);
+        let stale = self.dirty || self.raster.as_ref().is_none_or(|pm| (pm.width(), pm.height()) != (w, h));
+        if stale {
+            let mut pm = match self.raster.take() {
+                Some(mut pm) if (pm.width(), pm.height()) == (w, h) => {
+                    pm.fill(tiny_skia::Color::TRANSPARENT);
+                    pm
+                }
+                _ => Pixmap::new(w, h).ok_or("surface has no area")?,
+            };
+            let motion: &dyn MotionView = match &self.motion {
+                Some(m) => m,
+                None => &Still,
+            };
+            paint_svg(&self.placed.svg(motion), &mut pm.as_mut(), Transform::identity())?;
+            self.dirty = false;
+            self.raster = Some(pm);
         }
-        let motion: &dyn MotionView = match &self.motion {
-            Some(m) => m,
-            None => &Still,
-        };
-        paint_svg(&self.placed.svg(motion), &mut pm, 0.0, 0.0)?;
-        Ok(pm)
+        Ok(self.raster.as_ref().expect("rasterised above"))
+    }
+
+    /// Composite the current frame into the caller's `target` through
+    /// `transform`; see [`Surface::raster`] for when it is redrawn.
+    pub fn draw(&mut self, target: &mut PixmapMut<'_>, transform: Transform, opacity: f32) -> Result<(), String> {
+        let pm = self.raster()?;
+        target.draw_pixmap(0, 0, pm.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, transform, None);
+        Ok(())
     }
 }
 
@@ -410,16 +439,10 @@ fn strip_value(v: &mut Value, host: &[&str]) {
     }
 }
 
-fn parse_hex(hex: &str) -> Result<tiny_skia::Color, String> {
-    let h = hex.trim_start_matches('#');
-    let c = |i: usize| u8::from_str_radix(h.get(i..i + 2).ok_or(format!("bad colour {hex}"))?, 16).map_err(|e| format!("bad colour {hex}: {e}"));
-    Ok(tiny_skia::Color::from_rgba8(c(0)?, c(2)?, c(4)?, 255))
-}
-
-/// Rasterise `svg` into `target` at `(x, y)` with Inter loaded.
-pub fn paint_svg(svg: &str, target: &mut Pixmap, x: f32, y: f32) -> Result<(), String> {
+/// Rasterise `svg` into `target` through `transform`, with Inter loaded.
+pub fn paint_svg(svg: &str, target: &mut PixmapMut<'_>, transform: Transform) -> Result<(), String> {
     let resolvers = usvg::Resolvers { font: fonts()?.resolver(), ..usvg::Resolvers::default() };
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers).map_err(|e| format!("openui-native produced invalid SVG: {e}"))?;
-    resvg::render(&tree, Transform::from_translate(x, y), &mut target.as_mut());
+    resvg::render(&tree, transform, target);
     Ok(())
 }
