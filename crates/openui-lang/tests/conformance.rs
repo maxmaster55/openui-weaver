@@ -4,6 +4,7 @@
 
 use openui_lang::eval::{Env, HostFn};
 use openui_lang::library::Library;
+use openui_lang::merge::merge_statements;
 use openui_lang::parser::{parse, Issue, ParseResult, StreamParser};
 use openui_lang::value::{ActionStep, Element, Value};
 use serde_json::{json, Map, Value as Json};
@@ -23,6 +24,11 @@ const EXPECTED_PASS: &[&str] = &[
     "actions/009-custom-action",
     "actions/010-one-action-by-reference",
     "actions/011-action-list-is-data",
+    "editing/001-replace-and-add",
+    "editing/002-delete-and-gc",
+    "editing/003-state-delete",
+    "editing/005-fenced-patch",
+    "editing/006-no-root-statement-no-gc",
     "entry/001-root-statement",
     "entry/002-first-calls-root-component",
     "entry/003-root-component-later",
@@ -68,16 +74,10 @@ const EXPECTED_PASS: &[&str] = &[
     "streaming/006-truncated-string-escape",
 ];
 
-/// Fixture parts that need milestone 3 (editing, validators, interaction runner, serializer).
-fn skip_reason(id: &str, dir: &Path) -> Option<&'static str> {
-    if dir.join("patch.oui").exists() {
-        return Some("milestone 3: mergeStatements (editing)");
-    }
+/// Fixture parts that are not implemented yet.
+fn skip_reason(dir: &Path) -> Option<&'static str> {
     if dir.join("validation.json").exists() {
         return Some("milestone 3: structured validators");
-    }
-    if id.starts_with("editing/") {
-        return Some("milestone 3: editing");
     }
     None
 }
@@ -184,11 +184,12 @@ impl Harness {
         out
     }
 
-    fn check(&self, expected: &Map<String, Json>, result: &ParseResult) -> Vec<String> {
-        let actual = self.actual(result);
+    fn check(&self, expected: &Map<String, Json>, result: &ParseResult, statements: Option<Vec<String>>) -> Vec<String> {
+        let mut actual = self.actual(result);
+        actual.insert("statements".into(), json!(statements));
         let mut diffs = Vec::new();
-        for key in ["root", "errors", "unresolved", "orphans", "incomplete", "state", "errorObjects"] {
-            let optional = matches!(key, "state" | "errorObjects");
+        for key in ["root", "errors", "unresolved", "orphans", "incomplete", "state", "errorObjects", "statements"] {
+            let optional = matches!(key, "state" | "errorObjects" | "statements");
             if optional && !expected.contains_key(key) {
                 continue;
             }
@@ -216,13 +217,32 @@ impl Harness {
             for (i, c) in chunks.iter().enumerate() {
                 parser.push(c, i + 1 == chunks.len());
             }
-            let streamed = self.check(&expected, &parser.result(true)).into_iter().map(|d| format!("streamed {d}"));
-            let batch = self.check(&expected, &parse(&chunks.concat(), &self.library)).into_iter().map(|d| format!("batch {d}"));
+            let streamed = self.check(&expected, &parser.result(true), None).into_iter().map(|d| format!("streamed {d}"));
+            let batch = self.check(&expected, &parse(&chunks.concat(), &self.library), None).into_iter().map(|d| format!("batch {d}"));
             return streamed.chain(batch).collect();
         }
         let input = fs::read_to_string(dir.join("input.oui")).expect("input.oui");
-        self.check(&expected, &parse(&input, &self.library))
+        let patch = dir.join("patch.oui");
+        if patch.exists() {
+            let merged = merge_statements(&input, &fs::read_to_string(patch).expect("patch.oui"), "root");
+            return self.check(&expected, &parse(&merged, &self.library), Some(statement_ids(&merged)));
+        }
+        self.check(&expected, &parse(&input, &self.library), None)
     }
+}
+
+/// Statement names in a merged program, one statement per line as `mergeStatements` emits them.
+fn statement_ids(program: &str) -> Vec<String> {
+    program
+        .lines()
+        .filter_map(|l| {
+            let (lhs, rhs) = l.split_once('=')?;
+            let name = lhs.trim_end();
+            let ident = name.strip_prefix('$').unwrap_or(name);
+            let valid = !ident.is_empty() && ident.chars().all(|c| c.is_alphanumeric() || c == '_') && name == lhs.trim();
+            (valid && !rhs.starts_with('=')).then(|| name.to_string())
+        })
+        .collect()
 }
 
 fn read_json(path: &Path) -> Json {
@@ -288,7 +308,7 @@ fn conformance() {
     for area in dirs(&root) {
         for dir in dirs(&area) {
             let id = format!("{}/{}", area.file_name().unwrap().to_string_lossy(), dir.file_name().unwrap().to_string_lossy());
-            if let Some(reason) = skip_reason(&id, &dir) {
+            if let Some(reason) = skip_reason(&dir) {
                 rows.push((id, Outcome::Skip(reason), Vec::new()));
                 continue;
             }

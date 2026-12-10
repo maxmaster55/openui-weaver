@@ -6,6 +6,7 @@ pub mod eval;
 pub mod expr;
 pub mod lexer;
 pub mod library;
+pub mod merge;
 pub mod parser;
 pub mod preprocess;
 pub mod statements;
