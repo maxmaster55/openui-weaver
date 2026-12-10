@@ -188,6 +188,11 @@ impl Builder<'_> {
             "HorizontalBarChart" => self.hbars(e, &key, w),
             "SingleStackedBarChart" => self.stacked_bar(e, &key, w),
             "MarkDownRenderer" => markdown(e, w),
+            "ImageBlock" => image(e, w),
+            "ImageGallery" => gallery(e, w),
+            "ImageText" | "ImageTextLarge" => image_text(e, w),
+            "Chips" => chips(e, w),
+            "OptionCards" => option_cards(e, w),
             "TextCallout" => text_callout(e, w),
             "CodeBlock" => code_block(e, w),
             "InlineHeader" => inline_header(e, w),
@@ -1231,4 +1236,115 @@ fn metric(e: &Element, w: f64) -> Node {
         kids.push(Node::text(sub, LABEL_XS, TEXT_SECONDARY, w));
     }
     Node::group(Style::column().width(w).gap(SPACE_3XS), kids)
+}
+
+fn picture(alt: &str, w: f64, h: f64, caption: bool) -> Node {
+    let mut kids = vec![icon("image", (h * 0.3).clamp(12.0, 24.0), TEXT_SECONDARY)];
+    if caption && !alt.is_empty() {
+        kids.push(Node::text(alt, LABEL_XS, TEXT_SECONDARY, w - 2.0 * SPACE_S));
+    }
+    Node::boxed(Style::column().size(w, h).center().gap(SPACE_XS).padding(SPACE_S), Some(SUNK), Some(BORDER), RADIUS_L, kids).clipped()
+}
+
+fn gallery(e: &Element, w: f64) -> Node {
+    let images: Vec<&Value> = match e.prop("images") {
+        Some(Value::Arr(items)) => items.iter().collect(),
+        _ => Vec::new(),
+    };
+    let cols = if w < 300.0 { 2.0 } else { 3.0 };
+    let side = (w - SPACE_S * (cols - 1.0)) / cols;
+    let tiles = images
+        .iter()
+        .map(|img| {
+            let alt = img.get("alt").and_then(Value::as_str).unwrap_or("");
+            let mut kids = vec![picture(alt, side, side * 0.75, true)];
+            if let Some(d) = img.get("details").and_then(Value::as_str) {
+                kids.push(Node::text(d, LABEL_XS, TEXT_SECONDARY, side));
+            }
+            Node::group(Style::column().width(side).gap(SPACE_2XS), kids)
+        })
+        .collect();
+    wrap_rows(tiles, w, SPACE_S)
+}
+
+fn image_text(e: &Element, w: f64) -> Node {
+    let large = e.type_name == "ImageTextLarge";
+    let vertical = large || s(e, "layout") == Some("vertical");
+    let side = if large { w } else { n(e, "imageSize").unwrap_or(40.0) };
+    let pic = if large { picture(s(e, "alt").unwrap_or(""), w, (w * 9.0 / 16.0).min(200.0), true) } else { picture("", side, side, false) };
+    let inner = if vertical { w } else { w - side - SPACE_S };
+    let ty = if e.prop("bold") == Some(&Value::Bool(true)) { LABEL_SM_HEAVY } else { LABEL_SM };
+    let mut words = vec![Node::text(s(e, "title").unwrap_or(""), ty, TEXT, inner)];
+    if let Some(sub) = s(e, "subtitle") {
+        words.push(Node::text(sub, LABEL_XS, TEXT_SECONDARY, inner));
+    }
+    let words = Node::group(Style::column().gap(SPACE_3XS), words);
+    if vertical {
+        Node::group(Style::column().gap(SPACE_S).align(Align::Start), vec![pic, words])
+    } else {
+        Node::group(Style::row().gap(SPACE_S).align(Align::Center), vec![pic, words])
+    }
+}
+
+/// The values a Chips / OptionCards group starts with.
+fn defaults(e: &Element) -> Vec<String> {
+    match e.prop("defaultValue") {
+        Some(Value::Str(v)) => vec![v.clone()],
+        Some(Value::Arr(vs)) => vs.iter().map(Value::to_js_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn chips(e: &Element, w: f64) -> Node {
+    let on = defaults(e);
+    let items = elems(e.prop("items"))
+        .into_iter()
+        .map(|c| {
+            let selected = s(c, "value").is_some_and(|v| on.iter().any(|o| o == v));
+            let disabled = c.prop("disabled").is_some_and(Value::truthy);
+            let ink = if disabled { TEXT_DISABLED } else { TEXT };
+            let mut kids = Vec::new();
+            if let Some(Value::Element(i)) = c.prop("icon") {
+                if let Some(svg) = icon_svg(s(i, "name").unwrap_or(""), 14.0, ink) {
+                    kids.push(Node::svg(svg, 14.0, 14.0));
+                }
+            }
+            kids.push(Node::label(s(c, "label").unwrap_or(""), LABEL_SM, ink));
+            let (fill, stroke) = if selected { (ELEVATED, TEXT_SECONDARY) } else { (SUNK, BORDER_INTERACTIVE) };
+            Node::boxed(Style::row().height(32.0).padding(pad(0.0, SPACE_M)).gap(SPACE_XS).align(Align::Center), Some(fill), Some(stroke), RADIUS_FULL, kids)
+        })
+        .collect();
+    wrap_rows(items, w, SPACE_S)
+}
+
+fn option_cards(e: &Element, w: f64) -> Node {
+    let on = defaults(e);
+    let items = elems(e.prop("items"));
+    let cols = if w < 300.0 { 1.0 } else { 2.0 };
+    let cw = (w - SPACE_S * (cols - 1.0)) / cols;
+    let cards = items
+        .into_iter()
+        .map(|c| {
+            let selected = s(c, "value").is_some_and(|v| on.iter().any(|o| o == v));
+            let disabled = c.prop("disabled").is_some_and(Value::truthy);
+            let inner = cw - 2.0 * SPACE_M;
+            let mut kids = Vec::new();
+            match c.prop("topContent") {
+                Some(Value::Element(t)) if t.type_name == "Icon" => {
+                    if let Some(svg) = icon_svg(s(t, "name").unwrap_or(""), 20.0, TEXT) {
+                        kids.push(Node::svg(svg, 20.0, 20.0));
+                    }
+                }
+                Some(Value::Element(t)) => kids.push(picture(s(t, "alt").unwrap_or(""), inner, 80.0, false)),
+                _ => {}
+            }
+            kids.push(Node::text(s(c, "title").unwrap_or(""), LABEL_SM_HEAVY, if disabled { TEXT_DISABLED } else { TEXT }, inner));
+            if let Some(sub) = s(c, "subtitle") {
+                kids.push(Node::text(sub, LABEL_XS, TEXT_SECONDARY, inner));
+            }
+            let (fill, stroke) = if selected { (ELEVATED, TEXT_SECONDARY) } else { (SUNK, BORDER_INTERACTIVE) };
+            Node::boxed(Style::column().width(cw).padding(SPACE_M).gap(SPACE_XS), Some(fill), Some(stroke), RADIUS_L, kids)
+        })
+        .collect();
+    wrap_rows(cards, w, SPACE_S)
 }
