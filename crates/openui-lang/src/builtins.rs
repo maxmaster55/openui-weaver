@@ -67,6 +67,44 @@ fn resolve_field<'a>(obj: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+/// Base letter and accent rank of a Latin character; accented forms fold onto their base.
+fn fold(c: char) -> (char, u8) {
+    const ACCENTED: [(char, &str); 12] = [
+        ('a', "àáâãäåāăą"),
+        ('c', "çćĉċč"),
+        ('d', "ď"),
+        ('e', "èéêëēĕėęě"),
+        ('g', "ĝğġģ"),
+        ('i', "ìíîïĩīĭį"),
+        ('l', "ĺļľł"),
+        ('n', "ñńņň"),
+        ('o', "òóôõöøōŏő"),
+        ('s', "śŝşš"),
+        ('u', "ùúûüũūŭůűų"),
+        ('y', "ýÿŷ"),
+    ];
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    for (base, forms) in ACCENTED {
+        if let Some(rank) = forms.chars().position(|f| f == lower) {
+            return (base, rank as u8 + 1);
+        }
+    }
+    (lower, 0)
+}
+
+/// `String.prototype.localeCompare` order (ICU root collation levels, Latin subset):
+/// base letters first, then accents, then lowercase before uppercase.
+pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    let primary = |s: &str| s.chars().map(|c| fold(c).0).collect::<Vec<_>>();
+    let secondary = |s: &str| s.chars().map(|c| fold(c).1).collect::<Vec<_>>();
+    let tertiary = |s: &str| s.chars().map(|c| c.is_uppercase()).collect::<Vec<_>>();
+    primary(a)
+        .cmp(&primary(b))
+        .then_with(|| secondary(a).cmp(&secondary(b)))
+        .then_with(|| tertiary(a).cmp(&tertiary(b)))
+        .then_with(|| a.cmp(b))
+}
+
 fn is_numeric(v: &Value) -> bool {
     match v {
         Value::Num(_) => true,
@@ -130,7 +168,7 @@ pub fn call_function(name: &str, args: &[Value]) -> Value {
                 let ord = if is_numeric(&av) && is_numeric(&bv) {
                     av.to_number().total_cmp(&bv.to_number())
                 } else {
-                    nullish_text(&av).cmp(&nullish_text(&bv))
+                    locale_compare(&nullish_text(&av), &nullish_text(&bv))
                 };
                 if desc {
                     ord.reverse()
