@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+# A glob so sibling crates (openui-lang, openui-weaver) join without editing this file.
+members = ["crates/*"]
