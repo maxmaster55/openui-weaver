@@ -6,34 +6,38 @@ use crate::builtins::{builtin_kind, call_function, CallKind};
 use crate::library::{Checked, Checker, Library};
 use crate::parser::{Issue, IssueCode, ParseResult, Source};
 use crate::value::{ActionPlan, ActionStep, Binding, Element, Value};
+use std::borrow::Cow;
 
 /// A host implementation of a library function; it receives the named arguments as an object.
 pub type HostFn = fn(&Value) -> Value;
 
+/// What expressions evaluate against. Borrows the runtime's store, so building one is free.
 pub struct Env<'a> {
     pub library: &'a Library,
-    pub state: Vec<(String, Value)>,
+    pub state: Cow<'a, [(String, Value)]>,
     /// Current values of `Query`/`Mutation` statements.
-    pub refs: Vec<(String, Value)>,
+    pub refs: Cow<'a, [(String, Value)]>,
     pub functions: &'a [(&'a str, HostFn)],
 }
 
 impl<'a> Env<'a> {
     /// The environment before anything has run: declared state, queries showing their
     /// defaults and idle mutations.
-    pub fn initial(result: &ParseResult, library: &'a Library, functions: &'a [(&'a str, HostFn)]) -> Env<'a> {
+    pub fn initial(result: &'a ParseResult, library: &'a Library, functions: &'a [(&'a str, HostFn)]) -> Env<'a> {
         let mut env = Env {
             library,
-            state: result.state.clone(),
-            refs: Vec::new(),
+            state: Cow::Borrowed(&result.state),
+            refs: Cow::Owned(Vec::new()),
             functions,
         };
         for q in &result.queries {
             let data = q.defaults().map_or(Value::Null, |d| env.eval(d));
-            env.refs.push((q.id.clone(), data));
+            env.refs.to_mut().push((q.id.clone(), data));
         }
         for m in &result.mutations {
-            env.refs.push((m.id.clone(), mutation_status("idle", Value::Null, Value::Null)));
+            env.refs
+                .to_mut()
+                .push((m.id.clone(), mutation_status("idle", Value::Null, Value::Null)));
         }
         env
     }
@@ -83,7 +87,12 @@ impl<'a> Env<'a> {
         match value {
             Value::Deferred(expr) => self.arg(expr, bindable, &[]),
             Value::Arr(items) => Value::Arr(items.iter().map(|v| self.prop(v, bindable)).collect()),
-            Value::Obj(entries) => Value::Obj(entries.iter().map(|(k, v)| (k.clone(), self.prop(v, bindable))).collect()),
+            Value::Obj(entries) => Value::Obj(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.prop(v, bindable)))
+                    .collect(),
+            ),
             Value::Element(el) => Value::Element(Box::new(self.element(el))),
             other => other.clone(),
         }
@@ -123,7 +132,11 @@ impl<'a> Env<'a> {
             },
             Expr::RuntimeRef { name, .. } => lookup(&self.refs, name),
             Expr::Call { name, args, .. } => self.call(name, args, scope),
-            Expr::Bin { op: BinOp::And, left, right } => {
+            Expr::Bin {
+                op: BinOp::And,
+                left,
+                right,
+            } => {
                 let l = ev(left);
                 if l.truthy() {
                     ev(right)
@@ -131,7 +144,11 @@ impl<'a> Env<'a> {
                     l
                 }
             }
-            Expr::Bin { op: BinOp::Or, left, right } => {
+            Expr::Bin {
+                op: BinOp::Or,
+                left,
+                right,
+            } => {
                 let l = ev(left);
                 if l.truthy() {
                     l
@@ -175,7 +192,12 @@ impl<'a> Env<'a> {
             None => {}
         }
         if let Some((kind, sig)) = self.library.call(name) {
-            let named: Vec<(String, Value)> = sig.params.iter().enumerate().map(|(i, p)| (p.name.clone(), arg(i))).collect();
+            let named: Vec<(String, Value)> = sig
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.name.clone(), arg(i)))
+                .collect();
             return match kind {
                 CallKind::Action => Value::Plan(ActionPlan {
                     steps: vec![ActionStep::Custom {
@@ -213,7 +235,11 @@ impl<'a> Env<'a> {
             if v.is_null() && p.required {
                 return Value::Null;
             }
-            if checker.check(v, &p.schema, "").or_default(p.required, p.default.as_ref()) == Checked::Invalid {
+            if checker
+                .check(v, &p.schema, "")
+                .or_default(p.required, p.default.as_ref())
+                == Checked::Invalid
+            {
                 return Value::Null;
             }
         }
@@ -224,7 +250,9 @@ impl<'a> Env<'a> {
     }
 
     fn each(&self, args: &[Expr], scope: &[(String, Value)]) -> Value {
-        let (Some(list), Some(Expr::Ref(var) | Expr::Str(var)), Some(template)) = (args.first(), args.get(1), args.get(2)) else {
+        let (Some(list), Some(Expr::Ref(var) | Expr::Str(var)), Some(template)) =
+            (args.first(), args.get(1), args.get(2))
+        else {
             return Value::Arr(Vec::new());
         };
         let Value::Arr(items) = self.eval_in(list, scope) else {
@@ -245,7 +273,13 @@ impl<'a> Env<'a> {
 
     fn steps(&self, name: &str, args: &[Expr], scope: &[(String, Value)]) -> Vec<ActionStep> {
         let arg = |i: usize| args.get(i).map_or(Value::Null, |e| self.eval_in(e, scope));
-        let text = |v: Value| if v.is_null() { String::new() } else { v.to_js_string() };
+        let text = |v: Value| {
+            if v.is_null() {
+                String::new()
+            } else {
+                v.to_js_string()
+            }
+        };
         match name {
             "ToAssistant" => {
                 let context = arg(1);
@@ -256,10 +290,12 @@ impl<'a> Env<'a> {
             }
             "OpenUrl" => vec![ActionStep::OpenUrl { url: text(arg(0)) }],
             "Set" => match args.first() {
-                Some(Expr::State(target)) => vec![ActionStep::Set {
-                    target: target.clone(),
-                    value: args.get(1).cloned().unwrap_or(Expr::Null),
-                }],
+                Some(Expr::State(target)) => {
+                    vec![ActionStep::Set {
+                        target: target.clone(),
+                        value: args.get(1).cloned().unwrap_or(Expr::Null),
+                    }]
+                }
                 _ => Vec::new(),
             },
             "Reset" => vec![ActionStep::Reset {
@@ -272,10 +308,12 @@ impl<'a> Env<'a> {
                     .collect(),
             }],
             "Run" => match args.first() {
-                Some(Expr::RuntimeRef { name, kind }) => vec![ActionStep::Run {
-                    statement_id: name.clone(),
-                    kind: *kind,
-                }],
+                Some(Expr::RuntimeRef { name, kind }) => {
+                    vec![ActionStep::Run {
+                        statement_id: name.clone(),
+                        kind: *kind,
+                    }]
+                }
                 _ => Vec::new(),
             },
             "Action" => {
@@ -330,7 +368,13 @@ fn binary(op: BinOp, l: &Value, r: &Value) -> Value {
     let (a, b) = (l.to_number(), r.to_number());
     match op {
         BinOp::Add if matches!(l, Value::Str(_)) || matches!(r, Value::Str(_)) => {
-            let s = |v: &Value| if v.is_null() { String::new() } else { v.to_js_string() };
+            let s = |v: &Value| {
+                if v.is_null() {
+                    String::new()
+                } else {
+                    v.to_js_string()
+                }
+            };
             Value::Str(s(l) + &s(r))
         }
         BinOp::Add => Value::Num(a + b),
@@ -360,7 +404,12 @@ fn member(base: Value, field: &str) -> Value {
 /// JS property access: digit fields index lists, `length` measures strings.
 fn property(base: &Value, field: &str) -> Value {
     match base {
-        Value::Arr(items) => field.parse::<usize>().ok().and_then(|i| items.get(i)).cloned().unwrap_or(Value::Null),
+        Value::Arr(items) => field
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| items.get(i))
+            .cloned()
+            .unwrap_or(Value::Null),
         Value::Str(s) if field == "length" => Value::Num(s.encode_utf16().count() as f64),
         other => other.get(field).cloned().unwrap_or(Value::Null),
     }
@@ -399,8 +448,8 @@ pub fn state_default(value: Value, declared: &[(String, Value)], library: &Libra
             }
             let env = Env {
                 library,
-                state: declared.to_vec(),
-                refs: Vec::new(),
+                state: Cow::Borrowed(declared),
+                refs: Cow::Borrowed(&[]),
                 functions: &[],
             };
             env.eval(&expr)

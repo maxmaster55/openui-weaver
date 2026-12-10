@@ -1,14 +1,9 @@
 //! Element tree → OpenUI Lang source (`jsonToOpenUI`), the inverse of parse + evaluate.
 
-use crate::ast::{Expr, UnOp};
-use crate::builtins::is_builtin;
+use crate::ast::{Expr, UnOp, PREC_ATOM, PREC_MEMBER, PREC_TERNARY, PREC_UNARY};
+use crate::builtins::builtin_kind;
 use crate::library::Library;
 use crate::value::{js_number_string, ActionStep, Binding, Element, Value};
-
-const UNARY: u8 = 8;
-const POSTFIX: u8 = 9;
-const ATOM: u8 = 10;
-const TERNARY: u8 = 1;
 
 /// Converts a rendered tree back to source text: the root statement first, then every element
 /// that came from its own statement (children before parents), then non-null `state` declarations.
@@ -34,7 +29,9 @@ pub fn serialize_expr(e: &Expr, library: &Library) -> String {
         Expr::Null => "null".into(),
         Expr::Ref(n) | Expr::State(n) | Expr::Placeholder(n) | Expr::RuntimeRef { name: n, .. } => n.clone(),
         Expr::Arr(items) => format!("[{}]", join(items.iter().map(|i| serialize_expr(i, library)))),
-        Expr::Obj(entries) => format!("{{{}}}", join(entries.iter().map(|(k, v)| format!("{}: {}", key(k), serialize_expr(v, library))))),
+        Expr::Obj(entries) => {
+            format!("{{{}}}", join(entries.iter().map(|(k, v)| format!("{}: {}", key(k), serialize_expr(v, library)))))
+        }
         Expr::Bin { op, left, right } => {
             // Left-associative: a right operand that binds no tighter needs parens.
             let p = op.precedence();
@@ -45,7 +42,7 @@ pub fn serialize_expr(e: &Expr, library: &Library) -> String {
                 UnOp::Not => "!",
                 UnOp::Neg => "-",
             };
-            format!("{sym}{}", operand(inner, UNARY, library))
+            format!("{sym}{}", operand(inner, PREC_UNARY, library))
         }
         Expr::Ternary { cond, then, otherwise } => format!(
             "{} ? {} : {}",
@@ -53,8 +50,10 @@ pub fn serialize_expr(e: &Expr, library: &Library) -> String {
             operand(then, 2, library),
             operand(otherwise, 2, library)
         ),
-        Expr::Member { obj, field } => format!("{}.{field}", operand(obj, POSTFIX, library)),
-        Expr::Index { obj, index } => format!("{}[{}]", operand(obj, POSTFIX, library), serialize_expr(index, library)),
+        Expr::Member { obj, field } => format!("{}.{field}", operand(obj, PREC_MEMBER, library)),
+        Expr::Index { obj, index } => {
+            format!("{}[{}]", operand(obj, PREC_MEMBER, library), serialize_expr(index, library))
+        }
         Expr::Assign { target, value } => format!("{target} = {}", serialize_expr(value, library)),
         Expr::Call { name, args, .. } => call(name, args.iter().map(|a| serialize_expr(a, library)), library),
     }
@@ -62,10 +61,10 @@ pub fn serialize_expr(e: &Expr, library: &Library) -> String {
 
 fn operand(e: &Expr, min: u8, library: &Library) -> String {
     let prec = match e {
-        Expr::Ternary { .. } => TERNARY,
+        Expr::Ternary { .. } => PREC_TERNARY,
         Expr::Bin { op, .. } => op.precedence(),
-        Expr::Unary { .. } => UNARY,
-        _ => ATOM,
+        Expr::Unary { .. } => PREC_UNARY,
+        _ => PREC_ATOM,
     };
     let inner = serialize_expr(e, library);
     if prec < min {
@@ -76,7 +75,7 @@ fn operand(e: &Expr, min: u8, library: &Library) -> String {
 }
 
 fn call(name: &str, args: impl Iterator<Item = String>, library: &Library) -> String {
-    let at = name != "Action" && (is_builtin(name) || library.call(name).is_some());
+    let at = name != "Action" && (builtin_kind(name).is_some() || library.call(name).is_some());
     format!("{}{name}({})", if at { "@" } else { "" }, join(args))
 }
 
@@ -113,7 +112,9 @@ impl Serializer<'_> {
             Value::Num(n) => js_number_string(*n),
             Value::Str(s) => quote(s),
             Value::Arr(items) => format!("[{}]", join(items.iter().map(|i| self.value(i)))),
-            Value::Obj(entries) => format!("{{{}}}", join(entries.iter().map(|(k, v)| format!("{}: {}", key(k), self.value(v))))),
+            Value::Obj(entries) => {
+                format!("{{{}}}", join(entries.iter().map(|(k, v)| format!("{}: {}", key(k), self.value(v)))))
+            }
             Value::Element(el) => match &el.statement_id {
                 Some(id) => {
                     if !self.statements.iter().any(|(s, _)| s == id) {
@@ -124,7 +125,11 @@ impl Serializer<'_> {
                 }
                 None => self.element_expr(el),
             },
-            Value::Plan(plan) => call("Action", std::iter::once(format!("[{}]", join(plan.steps.iter().map(|s| self.step(s))))), self.library),
+            Value::Plan(plan) => call(
+                "Action",
+                std::iter::once(format!("[{}]", join(plan.steps.iter().map(|s| self.step(s))))),
+                self.library,
+            ),
             Value::Binding(b) => self.binding(b),
             Value::Deferred(e) => serialize_expr(e, self.library),
         }
@@ -147,7 +152,9 @@ impl Serializer<'_> {
                 call("ToAssistant", args.into_iter(), lib)
             }
             ActionStep::OpenUrl { url } => call("OpenUrl", std::iter::once(quote(url)), lib),
-            ActionStep::Set { target, value } => call("Set", [target.clone(), serialize_expr(value, lib)].into_iter(), lib),
+            ActionStep::Set { target, value } => {
+                call("Set", [target.clone(), serialize_expr(value, lib)].into_iter(), lib)
+            }
             ActionStep::Reset { targets } => call("Reset", targets.iter().cloned(), lib),
             ActionStep::Run { statement_id, .. } => call("Run", std::iter::once(statement_id.clone()), lib),
             ActionStep::Custom { name, params } => {
@@ -169,7 +176,8 @@ impl Serializer<'_> {
             let args: Vec<String> = el.props.iter().map(|(_, v)| self.value(v)).collect();
             return format!("{}({})", el.type_name, args.join(", "));
         };
-        let mut args: Vec<String> = sig.params.iter().map(|p| el.prop(&p.name).map_or("null".into(), |v| self.value(v))).collect();
+        let mut args: Vec<String> =
+            sig.params.iter().map(|p| el.prop(&p.name).map_or("null".into(), |v| self.value(v))).collect();
         while args.last().is_some_and(|a| a == "null") && !sig.params[args.len() - 1].required {
             args.pop();
         }
@@ -185,8 +193,15 @@ mod tests {
 
     #[test]
     fn expressions_round_trip_with_minimal_parens() {
-        let library = Library::from_json(&serde_json::json!({"root": "Stack", "schema": {"$defs": {}}})).expect("library");
-        for src in ["a - (b - c) * -d", "!(x && y) || z", "c ? (d ? 1 : 2) : obj.k[0]", "{a: 1, \"b c\": [\"s\", null]}", "@Count(xs) + $n"] {
+        let library =
+            Library::from_json(&serde_json::json!({"root": "Stack", "schema": {"$defs": {}}})).expect("library");
+        for src in [
+            "a - (b - c) * -d",
+            "!(x && y) || z",
+            "c ? (d ? 1 : 2) : obj.k[0]",
+            "{a: 1, \"b c\": [\"s\", null]}",
+            "@Count(xs) + $n",
+        ] {
             let e = parse_expression(&tokenize(src));
             assert_eq!(serialize_expr(&e, &library), src);
         }
