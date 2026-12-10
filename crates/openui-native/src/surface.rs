@@ -108,6 +108,9 @@ pub struct Surface {
     issues: Vec<String>,
     /// Components the host draws itself, left out of the surface.
     host: &'static [&'static str],
+    /// Leave out what cannot be drawn (unknown components, parse notes)
+    /// instead of showing `unsupported:` notes: for end users, not authors.
+    quiet: bool,
     placed: Placed,
     /// The last rasterised frame; its buffer is reused at the same size.
     raster: Option<Pixmap>,
@@ -154,6 +157,7 @@ impl Surface {
             motion,
             issues,
             host: &[],
+            quiet: false,
             placed: Placed::new(Node::group(weaver_layout::Style::column(), Vec::new()), width),
             raster: None,
             dirty: true,
@@ -190,7 +194,21 @@ impl Surface {
         }
     }
 
+    /// Show nothing that cannot be drawn properly: no `unsupported:` notes,
+    /// no parse issues. The reply's own author never sees those anyway.
+    pub fn quiet(&mut self) {
+        self.quiet = true;
+        self.relayout();
+    }
+
+    pub fn width(&self) -> f64 {
+        self.width
+    }
+
     pub fn resize(&mut self, width: f64) {
+        if width == self.width {
+            return;
+        }
         self.width = width;
         self.relayout();
     }
@@ -255,7 +273,10 @@ impl Surface {
     }
 
     fn build(&mut self) {
-        let tree = self.runtime.tree().map(|e| strip(e, self.host));
+        let lib = self.library;
+        let known = |name: &str| lib.component(name).is_some();
+        let unknown: &dyn Fn(&str) -> bool = &|name| self.host.contains(&name) || (self.quiet && !known(name));
+        let tree = self.runtime.tree().map(|e| strip(e, unknown));
         let store = |name: &str| self.runtime.get(name);
         let tabs = |key: &str| self.tabs.get(key).cloned();
         let numbers: &dyn Numbers = match &self.motion {
@@ -264,7 +285,9 @@ impl Surface {
         };
         let mut b = Builder { store: &store, focus: &self.focus, tabs: &tabs, numbers, targets: Vec::new() };
         let mut kids: Vec<Node> = tree.iter().map(|e| b.element(e, "", self.width, None)).collect();
-        kids.extend(self.issues.iter().map(|i| unsupported(i, self.width).keyed(format!("issue:{i}"))));
+        if !self.quiet {
+            kids.extend(self.issues.iter().map(|i| unsupported(i, self.width).keyed(format!("issue:{i}"))));
+        }
         let root = Node::group(weaver_layout::Style::column().width(self.width).gap(crate::theme::SPACE_M), kids);
         let targets = std::mem::take(&mut b.targets);
         self.placed = Placed::new(root, self.width);
@@ -438,15 +461,16 @@ impl Surface {
     }
 }
 
-fn strip(mut e: Element, host: &[&str]) -> Element {
+fn strip(mut e: Element, host: &dyn Fn(&str) -> bool) -> Element {
     for (_, v) in &mut e.props {
         strip_value(v, host);
     }
     e
 }
 
-fn strip_value(v: &mut Value, host: &[&str]) {
-    let hosted = |v: &Value| matches!(v, Value::Element(e) if host.contains(&e.type_name.as_str()));
+/// Removes every element `host` names (drawn elsewhere, or not drawable).
+fn strip_value(v: &mut Value, host: &dyn Fn(&str) -> bool) {
+    let hosted = |v: &Value| matches!(v, Value::Element(e) if host(&e.type_name));
     match v {
         Value::Arr(items) => {
             items.retain(|i| !hosted(i));
