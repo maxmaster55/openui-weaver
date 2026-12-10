@@ -5,6 +5,7 @@ use crate::eval::{lookup, mutation_status, upsert, Env, HostFn};
 use crate::library::Library;
 use crate::parser::{ParseResult, ToolStatement};
 use crate::value::{ActionStep, Element, RefKind, Value};
+use std::borrow::Cow;
 
 /// Runs `Query`/`Mutation` tools; `None` means the host has no such tool.
 pub trait ToolProvider {
@@ -37,25 +38,27 @@ const SETTLE_ROUNDS: usize = 32;
 
 impl<'a> Runtime<'a> {
     /// Mounts a program and runs its queries.
-    pub fn mount(result: ParseResult, library: &'a Library, functions: &'a [(&'a str, HostFn)], tools: &mut dyn ToolProvider) -> Runtime<'a> {
-        let Env { state, refs, .. } = Env::initial(&result, library, functions);
-        let mut rt = Runtime {
-            library,
-            functions,
-            fetched: vec![None; result.queries.len()],
-            result,
-            store: state,
-            refs,
+    pub fn mount(
+        result: ParseResult,
+        library: &'a Library,
+        functions: &'a [(&'a str, HostFn)],
+        tools: &mut dyn ToolProvider,
+    ) -> Runtime<'a> {
+        let (state, refs) = {
+            let env = Env::initial(&result, library, functions);
+            (env.state.into_owned(), env.refs.into_owned())
         };
+        let mut rt =
+            Runtime { library, functions, fetched: vec![None; result.queries.len()], result, store: state, refs };
         rt.settle(tools);
         rt
     }
 
-    pub fn env(&self) -> Env<'a> {
+    fn env(&self) -> Env<'_> {
         Env {
             library: self.library,
-            state: self.store.clone(),
-            refs: self.refs.clone(),
+            state: Cow::Borrowed(&self.store),
+            refs: Cow::Borrowed(&self.refs),
             functions: self.functions,
         }
     }
@@ -75,7 +78,14 @@ impl<'a> Runtime<'a> {
     }
 
     /// Writes an unbound input's value as `{value, componentType}`, under its form when it has one.
-    pub fn set_field(&mut self, form: Option<&str>, component_type: &str, name: &str, value: Value, tools: &mut dyn ToolProvider) {
+    pub fn set_field(
+        &mut self,
+        form: Option<&str>,
+        component_type: &str,
+        name: &str,
+        value: Value,
+        tools: &mut dyn ToolProvider,
+    ) {
         let wrapped = Value::Obj(vec![
             ("value".to_string(), value),
             ("componentType".to_string(), Value::Str(component_type.to_string())),
@@ -96,7 +106,13 @@ impl<'a> Runtime<'a> {
 
     /// Runs a component's action prop: a plan step by step, or (for `null`) a plain
     /// `continue_conversation` carrying `message`. A failed mutation stops the plan.
-    pub fn trigger(&mut self, message: &str, form: Option<&str>, action: &Value, tools: &mut dyn ToolProvider) -> Vec<ActionEvent> {
+    pub fn trigger(
+        &mut self,
+        message: &str,
+        form: Option<&str>,
+        action: &Value,
+        tools: &mut dyn ToolProvider,
+    ) -> Vec<ActionEvent> {
         let steps = match action {
             Value::Plan(plan) => plan.steps.clone(),
             Value::Null => {
@@ -115,7 +131,9 @@ impl<'a> Runtime<'a> {
                     let params = vec![("url".to_string(), Value::Str(url.clone()))];
                     events.push(self.event("open_url", Value::Obj(params), "", form));
                 }
-                ActionStep::Custom { name, params } => events.push(self.event(name, Value::Obj(params.clone()), "", form)),
+                ActionStep::Custom { name, params } => {
+                    events.push(self.event(name, Value::Obj(params.clone()), "", form))
+                }
                 ActionStep::Set { target, value } => {
                     let v = self.env().eval(value);
                     upsert(&mut self.store, target, v);
@@ -141,7 +159,8 @@ impl<'a> Runtime<'a> {
     }
 
     fn mutate(&mut self, id: &str, tools: &mut dyn ToolProvider) -> bool {
-        let stmt = self.result.mutations.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("Run({id}): no such mutation"));
+        let stmt =
+            self.result.mutations.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("Run({id}): no such mutation"));
         let args = self.tool_args(stmt);
         let tool = stmt.tool().to_string();
         let (ok, status) = match tools.call(&tool, &args) {
@@ -169,7 +188,7 @@ impl<'a> Runtime<'a> {
             for (i, args) in stale {
                 let q = &self.result.queries[i];
                 if let Some(data) = tools.call(q.tool(), &args) {
-                    upsert(&mut self.refs, &q.id.clone(), data);
+                    upsert(&mut self.refs, &q.id, data);
                 }
                 self.fetched[i] = Some(args);
             }
