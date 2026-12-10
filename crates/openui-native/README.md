@@ -18,10 +18,16 @@ Motion uses `weave-motion` springs:
 let mut parser = openui_lang::parser::StreamParser::new(openui_native::library());
 let mut s = openui_native::Surface::new(openui_native::library(), parser.push(chunk, false), 480.0, Box::new(openui_native::NoTools), true)?;
 s.update(parser.push(next, true));         // streaming: user input and running springs survive
-while s.advance(1.0 / 60.0) { s.draw(&mut window.as_mut(), at, 1.0)?; } // redrawn only when something changed
+while s.advance(1.0 / 60.0) { s.draw(&mut window.as_mut(), at, 1.0)?; }
 for e in s.press(x, y) { /* e.kind == "continue_conversation" → send e.message */ }
 s.key(openui_native::Key::Char('a'));      // typed into the focused Input/TextArea
 ```
+
+Drawing has two layers:
+- `Surface::raster()` returns the surface's own `&Pixmap` (width × `height()`). It re-renders only after something changed (an update, input, a spring step, a resize); otherwise it is the cached pixmap from the last call. Use it to composite the panel yourself, as weaver-overlay does.
+- `Surface::draw(target, transform, opacity)` blits that raster into a caller-owned `PixmapMut` (a window buffer, a screenshot). The caller keeps the target, so nothing screen-sized is allocated per frame.
+
+`advance` returns whether anything is still moving; when it returns `false` the host can stop drawing until the next update or input.
 
 `Surface::hosting(&[..])` leaves named components out so the host can draw them itself. weaver-overlay uses it for its screen anchors.
 

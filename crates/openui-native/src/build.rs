@@ -7,7 +7,7 @@ use openui_lang::value::{js_number_string, Element, Value};
 use weaver_charts::{Chart, Theme};
 use weaver_layout::{Align, Insets, Justify, Style};
 
-use crate::node::{text_width, Anchor, Field, Hit, Look, Node};
+use crate::node::{text_tail, text_width, Anchor, Field, Hit, Look, Node};
 use crate::surface::Focus;
 use crate::theme::*;
 
@@ -421,10 +421,10 @@ impl Builder<'_> {
             "TextArea" => text_field(e, field, &value, editing, w, n(e, "rows").unwrap_or(3.0).max(1.0) as usize),
             "Select" => {
                 let open = matches!(self.focus, Focus::Choosing { field: f } if *f == field);
-                select(e, field, &value, open, w)
+                select(e, &field, &value, open, w)
             }
-            "CheckBoxGroup" | "SwitchGroup" => toggles(e, field, &value, key, w),
-            "RadioGroup" => radios(e, field, &value, w),
+            "CheckBoxGroup" | "SwitchGroup" => toggles(e, &field, &value, key, w),
+            "RadioGroup" => radios(e, &field, &value, w),
             "Slider" => slider(e, field, &value, key, w),
             other => unreachable!("{other} is not a field"),
         }
@@ -588,15 +588,12 @@ fn text_field(e: &Element, field: Field, value: &Value, editing: bool, w: f64, r
     let caret = || Node::boxed(Style::new().size(1.5, 18.0), Some(TEXT), None, 0.0, Vec::new());
     if rows == 1 {
         // A long value scrolls: keep the tail that fits, as a focused input does.
-        let mut tail = text.clone();
-        while text_width(&tail, LABEL_SM) > inner - 4.0 && !tail.is_empty() {
-            tail.remove(0);
-        }
+        let tail = text_tail(&text, LABEL_SM, inner - 4.0);
         let mut kids = vec![];
         if editing && color == TEXT_DISABLED {
             kids.push(caret());
         }
-        kids.push(Node::label(&tail, LABEL_SM, color));
+        kids.push(Node::label(tail, LABEL_SM, color));
         if editing && color == TEXT {
             kids.push(caret());
         }
@@ -611,7 +608,7 @@ fn text_field(e: &Element, field: Field, value: &Value, editing: bool, w: f64, r
         .hit(Hit::Edit(field))
 }
 
-fn select(e: &Element, field: Field, value: &Value, open: bool, w: f64) -> Node {
+fn select(e: &Element, field: &Field, value: &Value, open: bool, w: f64) -> Node {
     let items = elems(e.prop("items"));
     let current = value.as_str().unwrap_or("");
     let label = items.iter().find(|i| s(i, "value") == Some(current)).and_then(|i| s(i, "label"));
@@ -664,7 +661,7 @@ fn item_words(label: Option<&str>, description: Option<&str>, w: f64) -> Node {
     Node::group(Style::column().gap(SPACE_3XS).grow(1.0), words)
 }
 
-fn toggles(e: &Element, field: Field, value: &Value, key: &str, w: f64) -> Node {
+fn toggles(e: &Element, field: &Field, value: &Value, key: &str, w: f64) -> Node {
     let switch = e.type_name == "SwitchGroup";
     let rows = elems(e.prop("items"))
         .into_iter()
@@ -694,7 +691,7 @@ fn toggles(e: &Element, field: Field, value: &Value, key: &str, w: f64) -> Node 
     Node::group(Style::column().gap(SPACE_M), rows)
 }
 
-fn radios(e: &Element, field: Field, value: &Value, w: f64) -> Node {
+fn radios(e: &Element, field: &Field, value: &Value, w: f64) -> Node {
     let current = value.as_str().unwrap_or("");
     let rows = elems(e.prop("items"))
         .into_iter()

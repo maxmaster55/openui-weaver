@@ -103,6 +103,11 @@ pub fn text_width(s: &str, ty: Type) -> f64 {
     fonts().expect("fonts are checked when a Surface is created").width(s, ty.0, ty.2)
 }
 
+/// The longest tail of `s` that fits in `max`.
+pub fn text_tail(s: &str, ty: Type, max: f64) -> &str {
+    fonts().expect("fonts are checked when a Surface is created").tail(s, ty.0, ty.2, max)
+}
+
 /// A laid-out tree: every node's rectangle in pre-order, relative to the root.
 pub struct Placed {
     pub root: Node,
@@ -213,6 +218,8 @@ pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+const WRITE: &str = "writing to a String cannot fail";
+
 /// How far a revealed node rises as it fades in.
 const REVEAL_RISE: f64 = 6.0;
 
@@ -230,7 +237,7 @@ fn paint(n: &Node, rects: &[Rect], i: &mut usize, moved: (f64, f64), motion: &dy
         let alpha = motion.reveal(k).clamp(0.0, 1.0);
         let (dx, dy) = (moved_here.0 - moved.0, moved_here.1 - moved.1 + (1.0 - alpha) * REVEAL_RISE);
         if alpha < 1.0 || dx != 0.0 || dy != 0.0 {
-            let _ = write!(s, r#"<g transform="translate({dx:.2},{dy:.2})" opacity="{alpha:.3}">"#);
+            write!(s, r#"<g transform="translate({dx:.2},{dy:.2})" opacity="{alpha:.3}">"#).expect(WRITE);
             close = true;
         }
         // Inside the group the parent's offset already applies; draw at the target origin.
@@ -240,18 +247,25 @@ fn paint(n: &Node, rects: &[Rect], i: &mut usize, moved: (f64, f64), motion: &dy
         Look::None => {}
         Look::Box { fill, stroke, radius } => {
             let rad = radius.min(r.width / 2.0).min(r.height / 2.0);
-            let fill = fill.map_or(r#"fill="none""#.to_string(), Color::fill_attr);
-            let stroke = stroke.map_or(String::new(), |c| format!(r#" {} stroke-width="1""#, c.stroke_attr()));
             // Strokes sit inside the box, as CSS borders do.
-            let inset = if stroke.is_empty() { 0.0 } else { 0.5 };
-            let _ = write!(
+            let inset = if stroke.is_some() { 0.5 } else { 0.0 };
+            write!(
                 s,
-                r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" rx="{rad:.2}" {fill}{stroke}/>"#,
+                r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" rx="{rad:.2}" "#,
                 r.x + inset,
                 r.y + inset,
                 (r.width - 2.0 * inset).max(0.0),
                 (r.height - 2.0 * inset).max(0.0),
-            );
+            )
+            .expect(WRITE);
+            match fill {
+                Some(c) => write!(s, "{}", c.fill_attr()).expect(WRITE),
+                None => s.push_str(r#"fill="none""#),
+            }
+            if let Some(c) = stroke {
+                write!(s, r#" {} stroke-width="1""#, c.stroke_attr()).expect(WRITE);
+            }
+            s.push_str("/>");
         }
         Look::Text { lines, ty, color, anchor } => {
             let (x, a) = match anchor {
@@ -262,7 +276,7 @@ fn paint(n: &Node, rects: &[Rect], i: &mut usize, moved: (f64, f64), motion: &dy
             for (li, line) in lines.iter().enumerate() {
                 // Inter's ascender is 0.96875 em and its content box 1.2109 em; CSS centres that box in the line.
                 let base = r.y + li as f64 * lh + (lh - 1.2109 * ty.0) / 2.0 + 0.96875 * ty.0;
-                let _ = write!(
+                write!(
                     s,
                     r#"<text x="{x:.2}" y="{base:.2}" font-family="{FAMILY}" font-size="{}" font-weight="{}" letter-spacing="{:.3}" text-anchor="{a}" {}>{}</text>"#,
                     ty.0,
@@ -270,11 +284,12 @@ fn paint(n: &Node, rects: &[Rect], i: &mut usize, moved: (f64, f64), motion: &dy
                     TRACKING_EM * ty.0,
                     color.fill_attr(),
                     esc(line)
-                );
+                )
+                .expect(WRITE);
             }
         }
         Look::Svg(doc) => {
-            let _ = write!(s, r#"<g transform="translate({:.2},{:.2})">{doc}</g>"#, r.x, r.y);
+            write!(s, r#"<g transform="translate({:.2},{:.2})">{doc}</g>"#, r.x, r.y).expect(WRITE);
         }
     }
     for c in &n.children {
