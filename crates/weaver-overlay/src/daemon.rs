@@ -106,6 +106,8 @@ pub struct DaemonOptions {
     pub capture_cmd: Option<String>,
     pub socket: PathBuf,
     pub replies: Replies,
+    /// Kinds of PC action allowed for good ("Always allow").
+    pub permissions: crate::permissions::Permissions,
 }
 
 enum ModelMsg {
@@ -372,14 +374,25 @@ impl Daemon {
     fn event(&mut self, event: Event) -> Result<(), String> {
         let mut queue = vec![event];
         while let Some(event) = queue.pop() {
+            // "Always allow": remember this kind of action before acting.
+            if let (Event::Permit(crate::machine::Permit::Always), State::Permitting { action, .. }) = (&event, &self.state) {
+                if let Err(e) = self.opts.permissions.allow(action) {
+                    eprintln!("weaver-overlay: {e}");
+                }
+            }
             let token = match &event {
                 Event::Token(t) => Some(t.clone()),
                 _ => None,
             };
             let state = std::mem::replace(&mut self.state, State::idle());
             let was_shown = state.on_screen();
-            let (state, effects) = reduce(state, event);
+            let (state, mut effects) = reduce(state, event);
             self.state = state;
+            // Already allowed for good: skip the card and act at once.
+            let auto = matches!(&self.state, State::Permitting { action, .. } if self.opts.permissions.allows(action));
+            if auto {
+                effects.retain(|e| !matches!(e, Effect::ShowOverlay(_)));
+            }
             if let Some(t) = token {
                 self.on_token(&t);
             }
@@ -387,6 +400,10 @@ impl Daemon {
                 if let Some(next) = self.run_effect(effect, was_shown)? {
                     queue.push(next);
                 }
+            }
+            if auto {
+                queue.push(Event::Permit(crate::machine::Permit::Once));
+                continue;
             }
             self.sync_view()?;
         }
@@ -618,6 +635,7 @@ impl Daemon {
                 Card::Permit {
                     action: action.describe(),
                     detail: action.detail(),
+                    always: action.always_label().into(),
                 },
                 action_anchors(action),
             ),
