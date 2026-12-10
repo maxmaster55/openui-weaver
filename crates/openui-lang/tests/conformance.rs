@@ -5,6 +5,7 @@
 use openui_lang::eval::{Env, HostFn};
 use openui_lang::library::Library;
 use openui_lang::merge::merge_statements;
+use openui_lang::serialize::json_to_openui;
 use openui_lang::parser::{parse, Issue, ParseResult, StreamParser};
 use openui_lang::value::{ActionStep, Element, Value};
 use serde_json::{json, Map, Value as Json};
@@ -227,7 +228,21 @@ impl Harness {
             let merged = merge_statements(&input, &fs::read_to_string(patch).expect("patch.oui"), "root");
             return self.check(&expected, &parse(&merged, &self.library), Some(statement_ids(&merged)));
         }
-        self.check(&expected, &parse(&input, &self.library), None)
+        let result = parse(&input, &self.library);
+        let mut diffs = self.check(&expected, &result, None);
+        if dir.to_string_lossy().contains("-roundtrip-") {
+            diffs.extend(self.roundtrip(&expected, &result));
+        }
+        diffs
+    }
+
+    /// Serializes the rendered tree back to source and checks it renders the same again.
+    fn roundtrip(&self, expected: &Map<String, Json>, result: &ParseResult) -> Option<String> {
+        let env = Env::initial(result, &self.library, FUNCTIONS);
+        let tree = env.eval_root(result).0?;
+        let text = json_to_openui(&tree, &self.library, &[]);
+        let again = self.actual(&parse(&text, &self.library))["root"].clone();
+        (Some(&again) != expected.get("root")).then(|| format!("roundtrip: {text:?} renders {again}"))
     }
 }
 
