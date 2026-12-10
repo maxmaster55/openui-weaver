@@ -104,19 +104,6 @@ impl Fonts {
         s.chars().map(self.advances(px, w)).sum()
     }
 
-    /// The longest tail of `s` no wider than `max` (a scrolled single-line field).
-    pub(crate) fn tail<'s>(&self, s: &'s str, px: f64, w: Weight, max: f64) -> &'s str {
-        let advance = self.advances(px, w);
-        let mut used = 0.0;
-        for (i, c) in s.char_indices().rev() {
-            used += advance(c);
-            if used > max {
-                return &s[i + c.len_utf8()..];
-            }
-        }
-        s
-    }
-
     /// Break `s` into lines no wider than `max`, at spaces; a word longer
     /// than a line is broken between characters. `\n` always breaks.
     pub(crate) fn wrap(&self, s: &str, px: f64, w: Weight, max: f64) -> Vec<String> {
@@ -182,19 +169,15 @@ mod tests {
     }
 
     #[test]
-    fn long_text_wraps_and_trims_in_linear_time() {
+    fn long_text_wraps_in_linear_time() {
         let f = fonts().unwrap();
         let text = "lorem ipsum dolor sit amet ".repeat(20_000);
         let start = std::time::Instant::now();
         let lines = f.wrap(&text, 14.0, Weight::Regular, 300.0);
-        let tail = f.tail(&text, 14.0, Weight::Regular, 300.0);
         // Quadratic re-measuring took minutes at this size; linear is milliseconds.
         assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
         assert!(lines.len() > 1000 && lines.iter().all(|l| f.width(l, 14.0, Weight::Regular) <= 300.0 + 1e-6));
         assert_eq!(lines.join(" "), text.trim_end(), "no word dropped");
-        assert!(text.ends_with(tail) && f.width(tail, 14.0, Weight::Regular) <= 300.0);
-        let longer = &text[text.len() - tail.len() - 1..];
-        assert!(f.width(longer, 14.0, Weight::Regular) > 300.0, "the tail is the longest that fits");
         let word = "x".repeat(500);
         assert!(f.wrap(&word, 14.0, Weight::Regular, 50.0).iter().all(|l| !l.is_empty()));
     }

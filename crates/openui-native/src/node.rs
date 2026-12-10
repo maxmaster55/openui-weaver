@@ -60,12 +60,14 @@ pub struct Node {
     /// Keyed nodes fade in when they first appear and glide when the layout moves them.
     pub key: Option<String>,
     pub hit: Option<Hit>,
+    /// Children paint only inside this node's rectangle (a scrolled field).
+    pub clip: bool,
     pub children: Vec<Node>,
 }
 
 impl Node {
     pub fn new(style: Style, look: Look) -> Node {
-        Node { style, look, key: None, hit: None, children: Vec::new() }
+        Node { style, look, key: None, hit: None, clip: false, children: Vec::new() }
     }
     pub fn group(style: Style, children: Vec<Node>) -> Node {
         Node { children, ..Node::new(style, Look::None) }
@@ -97,15 +99,19 @@ impl Node {
         self.hit = Some(hit);
         self
     }
+    pub fn clipped(mut self) -> Node {
+        self.clip = true;
+        self
+    }
 }
 
 pub fn text_width(s: &str, ty: Type) -> f64 {
     fonts().expect("fonts are checked when a Surface is created").width(s, ty.0, ty.2)
 }
 
-/// The longest tail of `s` that fits in `max`.
-pub fn text_tail(s: &str, ty: Type, max: f64) -> &str {
-    fonts().expect("fonts are checked when a Surface is created").tail(s, ty.0, ty.2, max)
+/// `s` wrapped to lines no wider than `max`.
+pub fn text_lines(s: &str, ty: Type, max: f64) -> Vec<String> {
+    fonts().expect("fonts are checked when a Surface is created").wrap(s, ty.0, ty.2, max.max(1.0))
 }
 
 /// A laid-out tree: every node's rectangle in pre-order, relative to the root.
@@ -292,8 +298,22 @@ fn paint(n: &Node, rects: &[Rect], i: &mut usize, moved: (f64, f64), motion: &dy
             write!(s, r#"<g transform="translate({:.2},{:.2})">{doc}</g>"#, r.x, r.y).expect(WRITE);
         }
     }
+    // Measured advances guess at glyphs Inter lacks (emoji); the clip keeps
+    // whatever a fallback font really draws inside the box.
+    if n.clip {
+        let id = *i - 1;
+        write!(
+            s,
+            r#"<clipPath id="clip{id}"><rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}"/></clipPath><g clip-path="url(#clip{id})">"#,
+            r.x, r.y, r.width, r.height
+        )
+        .expect(WRITE);
+    }
     for c in &n.children {
         paint(c, rects, i, moved_here, motion, s);
+    }
+    if n.clip {
+        s.push_str("</g>");
     }
     if close {
         s.push_str("</g>");
