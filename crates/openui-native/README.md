@@ -60,7 +60,7 @@ To render the same run headless:
 cargo run --release -p openui-native-demo -- --gif crates/openui-native-demo/assets/demo.gif
 ```
 
-The GIF shows the reply streaming and settling, then a follow-up being typed and sent.
+The GIF shows the reply streaming and settling, then a follow-up being typed and sent. It is build output: `assets/*.gif` is git-ignored, so render it locally rather than committing it.
 
 ## Honest gaps
 
