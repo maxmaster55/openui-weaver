@@ -2,8 +2,11 @@
 
 pub mod ast;
 pub mod builtins;
+pub mod eval;
 pub mod expr;
 pub mod lexer;
+pub mod library;
+pub mod parser;
 pub mod preprocess;
 pub mod statements;
 pub mod value;
