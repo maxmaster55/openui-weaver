@@ -46,7 +46,7 @@ const fn opt(name: &'static str, ty: Ty) -> Param {
     Param { name, ty, required: false }
 }
 
-const CONTENT: &str = "(CardHeader | TextContent | MarkDownRenderer | Callout | TextCallout | CodeBlock | InlineHeader | Steps | Accordion | ListBlock | Buttons | Button | IconButton | Stack | Table | Tabs | Form | BarChart | LineChart | AreaChart | HorizontalBarChart | PieChart | RadialChart | SingleStackedBarChart | Image | Separator | Tag | TagBlock | Icon | Label | Text | BoldText | IconText | MetricIndicatorInline | MetricIndicatorWithStrikethrough)";
+const CONTENT: &str = "(CardHeader | TextContent | MarkDownRenderer | Callout | TextCallout | CodeBlock | InlineHeader | Steps | Accordion | ListBlock | Buttons | Button | IconButton | Stack | Table | Tabs | Form | BarChart | LineChart | AreaChart | HorizontalBarChart | PieChart | RadialChart | SingleStackedBarChart | Image | ImageBlock | ImageGallery | ImageText | ImageTextLarge | Separator | Tag | TagBlock | Icon | Label | Text | BoldText | IconText | MetricIndicatorInline | MetricIndicatorWithStrikethrough)";
 const SIZES: Ty = Ty::Enum(&["small", "default", "large", "small-heavy", "large-heavy"]);
 const RULES: Param = opt("rules", Ty::Obj);
 
@@ -464,6 +464,72 @@ pub const COMPONENTS: &[Component] = &[
         name: "SingleStackedBarChart",
         params: &[req("labels", Ty::List("string")), req("values", Ty::List("number"))],
         description: "One bar split into parts of a whole",
+    },
+    Component {
+        name: "ImageBlock",
+        params: &[req("src", Ty::Str), opt("alt", Ty::Str)],
+        description: "A standalone image",
+    },
+    Component {
+        name: "ImageGallery",
+        params: &[req("images", Ty::List("{src: string, alt?: string, details?: string}"))],
+        description: "A grid of images",
+    },
+    Component {
+        name: "ImageText",
+        params: &[
+            req("src", Ty::Str),
+            opt("alt", Ty::Str),
+            req("title", Ty::Str),
+            opt("subtitle", Ty::Str),
+            opt("bold", Ty::Bool),
+            opt("layout", Ty::Enum(&["horizontal", "vertical"])),
+            opt("imageSize", Ty::Num),
+        ],
+        description: "A small image beside a title and subtitle",
+    },
+    Component {
+        name: "ImageTextLarge",
+        params: &[req("src", Ty::Str), opt("alt", Ty::Str), req("title", Ty::Str), opt("subtitle", Ty::Str), opt("bold", Ty::Bool)],
+        description: "A large image above a title and subtitle",
+    },
+    Component {
+        name: "Chips",
+        params: &[
+            req("name", Ty::Str),
+            opt("type", Ty::Enum(&["single", "multiple"])),
+            req("items", Ty::List("ChipItem")),
+            RULES,
+            opt("defaultValue", Ty::Any),
+        ],
+        description: "Selectable chips",
+    },
+    Component {
+        name: "ChipItem",
+        params: &[req("value", Ty::Str), req("label", Ty::Str), opt("icon", Ty::Ref("Icon")), opt("disabled", Ty::Bool)],
+        description: "One chip",
+    },
+    Component {
+        name: "OptionCards",
+        params: &[
+            req("name", Ty::Str),
+            opt("type", Ty::Enum(&["single", "multiple"])),
+            req("items", Ty::List("OptionCard")),
+            RULES,
+            opt("defaultValue", Ty::Any),
+        ],
+        description: "Selectable cards",
+    },
+    Component {
+        name: "OptionCard",
+        params: &[
+            req("value", Ty::Str),
+            req("title", Ty::Str),
+            opt("subtitle", Ty::Str),
+            opt("topContent", Ty::Ref("Icon | Image")),
+            opt("disabled", Ty::Bool),
+        ],
+        description: "One selectable card",
     },
 ];
 

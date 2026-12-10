@@ -114,7 +114,7 @@ fn every_component_in_the_table_is_drawn_not_reported_unsupported() {
     for c in openui_native::library::COMPONENTS {
         let frag = match c.name {
             // Item types only appear inside their parents; their parents' goldens cover them.
-            "StepsItem" | "TabItem" | "FormControl" | "SelectItem" | "CheckBoxItem" | "RadioItem" | "SwitchItem" | "Series" | "Col" | "AccordionItem" | "ListItem" => continue,
+            "StepsItem" | "TabItem" | "FormControl" | "SelectItem" | "CheckBoxItem" | "RadioItem" | "SwitchItem" | "Series" | "Col" | "AccordionItem" | "ListItem" | "ChipItem" | "OptionCard" => continue,
             _ => c.name,
         };
         let src = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cases"))

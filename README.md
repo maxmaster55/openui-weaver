@@ -89,7 +89,7 @@ By default the fixtures are read from a sibling checkout at `../openui`. To poin
 Two libraries matter here, with different names:
 
 1. The fixtures use a 12-component **test library** (`library.json`). It is parser-level, and `openui-lang` handles all of it.
-2. `openui-native` draws OpenUI's **react-ui `openuiLibrary`**, which is what models are prompted with. It implements 54 components, all names in react-ui's 82-entry `openuiLibrary` (`BarChart`, `LineChart` and `AreaChart` are the names react-ui's condensed charts register). Anything else is drawn as a visible `unsupported: <Name>` box, not dropped.
+2. `openui-native` draws OpenUI's **react-ui `openuiLibrary`**, which is what models are prompted with. It implements 62 components, all names in react-ui's 82-entry `openuiLibrary` (`BarChart`, `LineChart` and `AreaChart` are the names react-ui's condensed charts register). Anything else is drawn as a visible `unsupported: <Name>` box, not dropped.
 
 This table lists components only. Their props are given by the docs signatures: `openui_native::library()` renders the prompt signatures, and [crates/openui-native/README.md](crates/openui-native/README.md) describes them.
 
@@ -115,9 +115,11 @@ This table lists components only. Their props are given by the docs signatures: 
 | ListBlock, ListItem, IconButton | ✓ | press runs the action | `lists` |
 | Text, BoldText, IconText, MetricIndicatorInline, MetricIndicatorWithStrikethrough | ✓ (previous value dimmed, not struck through) | — | `metrics` |
 | AreaChart, HorizontalBarChart, SingleStackedBarChart, RadialChart | ✓ (RadialChart drawn as a donut) | animated values | `charts2` |
+| Chips, ChipItem, OptionCards, OptionCard | ✓ (shows `defaultValue`; selection not yet interactive) | — | `choices` |
+| ImageBlock, ImageGallery, ImageText, ImageTextLarge | placeholder with alt text (no image loading) | — | `choices` |
 | anything else | `unsupported: <Name>` | — | `unsupported` |
 
-Not drawn yet (28): Carousel, Modal, DatePicker, Chips/ChipItem, OptionCards/OptionCard, EditableTable, EntityList, ImageBlock, ImageGallery, ImageText, ImageTextLarge, the Radar/Scatter charts with ScatterSeries/Point and Slice, and the `*CardBlock`/`*CardItem` composites (Snippet, Overview, Context, Composite, Visual).
+Not drawn yet (20): Carousel, Modal, DatePicker, EditableTable, EntityList, the Radar/Scatter charts with ScatterSeries/Point and Slice, and the `*CardBlock`/`*CardItem` composites (Snippet, Overview, Context, Composite, Visual).
 
 ## Streaming
 
