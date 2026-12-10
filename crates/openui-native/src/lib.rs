@@ -4,6 +4,7 @@
 
 pub mod build;
 pub mod library;
+pub mod motion;
 pub mod node;
 pub mod surface;
 pub mod text;

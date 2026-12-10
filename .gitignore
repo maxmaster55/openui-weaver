@@ -1,3 +1,13 @@
 /target
 /crates/*/target
 /out
+# Rendered demo GIFs and live-test captures are build output (see the crate READMEs for the commands).
+/crates/*/assets/*.gif
+/crates/*/assets/live/
+# Live-test scripts (crates/weaver-overlay/scripts) write real-desktop captures and logs here.
+/shots/
+/ov.sock
+/ov-wl.sock
+/overlay.log
+/sway.log
+/sway-test.conf

@@ -7,9 +7,11 @@ description = "Draws OpenUI components, in OpenUI's own look, from openui-lang p
 
 [dependencies]
 openui-lang = { path = "../openui-lang" }
-weaver-layout = { path = "../../../weaver-layout", features = ["motion"] }
-weaver-charts = { path = "../../../weaver-charts" }
-weaver-icons = { path = "../../../weaver-icons" }
+weaver-layout = { git = "https://github.com/maxmaster55/weaver-layout", rev = "f4b341eb2a0421176962237cbd522ee484a8677e", features = ["motion"] }
+weaver-charts = { git = "https://github.com/maxmaster55/weaver-charts", rev = "433d4fcf38c2b6d8ce566df641a8d2f5cea2655e" }
+weaver-icons = { git = "https://github.com/maxmaster55/weaver-icons", rev = "841ef1aefe275b92144481496b0f34a0b985709b" }
+# No `rev`: this must be the same source weaver-layout and weaver-charts name, or the
+# SpringConfig types would not unify. Cargo.lock pins the commit.
 weaver-motion = { git = "https://github.com/maxmaster55/weave-motion" }
 resvg = "0.51"
 tiny-skia = "0.12"

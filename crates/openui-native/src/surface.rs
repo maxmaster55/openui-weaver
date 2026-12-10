@@ -10,24 +10,12 @@ use openui_lang::value::{Element, Value};
 use resvg::usvg;
 use tiny_skia::{Pixmap, Transform};
 use weaver_layout::{AnimatedLayout, Rect};
-use weaver_motion::{Animated, SpringConfig};
+use weaver_motion::Animated;
 
 use crate::build::{unsupported, Builder, Exact, Numbers, KNOB};
+use crate::motion;
 use crate::node::{Field, Hit, MotionView, Node, Placed, Still};
 use crate::text::fonts;
-
-/// Layout moves: a 300 ms spring with a little bounce, as the overlay's panel.
-fn ui_spring() -> SpringConfig {
-    SpringConfig::from_duration_bounce(0.3, 0.12).expect("constant spring is valid")
-}
-/// Reveals: 300 ms, no overshoot (opacity cannot pass 1).
-fn reveal_spring() -> SpringConfig {
-    SpringConfig::from_duration_bounce(0.3, 0.0).expect("constant spring is valid")
-}
-/// Progress (count-up numbers, chart growth): critically damped, 750 ms.
-fn progress_spring() -> SpringConfig {
-    SpringConfig::from_duration_bounce(0.75, 0.0).expect("constant spring is valid")
-}
 
 /// What has the keyboard. One field at a time.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -144,7 +132,7 @@ impl Surface {
         let issues = issues(&result);
         let runtime = Runtime::mount(result, library, &[], tools.as_mut());
         let motion = animate.then(|| Motion {
-            layout: AnimatedLayout::with_spring(ui_spring()),
+            layout: AnimatedLayout::with_spring(motion::ui()),
             reveal: HashMap::new(),
             numbers: HashMap::new(),
         });
@@ -257,11 +245,11 @@ impl Surface {
         if let Some(m) = &mut self.motion {
             let keyed = self.placed.keyed();
             for (k, _) in &keyed {
-                m.reveal.entry(k.clone()).or_insert_with(|| Animated::new(0.0, 1.0, reveal_spring()));
+                m.reveal.entry(k.clone()).or_insert_with(|| Animated::new(0.0, 1.0, motion::ui()));
             }
             m.layout.set_targets(keyed);
             for (k, t) in targets {
-                m.numbers.entry(k).or_insert_with(|| Animated::new(0.0, t, progress_spring())).set_target(t);
+                m.numbers.entry(k).or_insert_with(|| Animated::new(0.0, t, motion::progress())).set_target(t);
             }
         }
     }
