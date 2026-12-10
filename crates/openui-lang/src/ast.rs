@@ -1,5 +1,7 @@
 //! Expression tree produced by the parser (language.md §2).
 
+use crate::value::RefKind;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -105,6 +107,10 @@ pub enum Expr {
         target: String,
         value: Box<Expr>,
     },
+    /// A reference to a `Query(...)` or `Mutation(...)` statement, resolved at runtime.
+    RuntimeRef { name: String, kind: RefKind },
+    /// A name that did not resolve (unknown or cyclic); evaluates to null.
+    Placeholder(String),
 }
 
 impl Expr {
@@ -113,7 +119,7 @@ impl Expr {
         f(self);
         match self {
             Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Null => {}
-            Expr::Ref(_) | Expr::State(_) => {}
+            Expr::Ref(_) | Expr::State(_) | Expr::RuntimeRef { .. } | Expr::Placeholder(_) => {}
             Expr::Arr(items) => items.iter().for_each(|e| e.walk(f)),
             Expr::Obj(entries) => entries.iter().for_each(|(_, e)| e.walk(f)),
             Expr::Call { args, .. } => args.iter().for_each(|e| e.walk(f)),
