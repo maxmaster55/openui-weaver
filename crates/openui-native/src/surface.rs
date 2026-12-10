@@ -113,6 +113,8 @@ pub struct Surface {
     raster: Option<Pixmap>,
     /// `raster` no longer shows the current layout and springs.
     dirty: bool,
+    /// Dark (0) to light (1) tokens; see [`crate::theme::with_light`].
+    light: f64,
 }
 
 /// Unknown components always show; other issues only once the reply is complete,
@@ -155,6 +157,7 @@ impl Surface {
             placed: Placed::new(Node::group(weaver_layout::Style::column(), Vec::new()), width),
             raster: None,
             dirty: true,
+            light: 0.0,
         };
         s.relayout();
         Ok(s)
@@ -177,6 +180,14 @@ impl Surface {
     pub fn hosting(&mut self, names: &'static [&'static str]) {
         self.host = names;
         self.relayout();
+    }
+
+    /// Draw with the dark (0) or light (1) tokens, or a blend while cross-fading.
+    pub fn set_light(&mut self, light: f64) {
+        if light != self.light {
+            self.light = light;
+            self.relayout();
+        }
     }
 
     pub fn resize(&mut self, width: f64) {
@@ -237,7 +248,13 @@ impl Surface {
         }
     }
 
+    /// Colours are written out while building (chart themes, icons), so the
+    /// scheme applies here as well as when painting.
     fn relayout(&mut self) {
+        crate::theme::with_light(self.light, || self.build());
+    }
+
+    fn build(&mut self) {
         let tree = self.runtime.tree().map(|e| strip(e, self.host));
         let store = |name: &str| self.runtime.get(name);
         let tabs = |key: &str| self.tabs.get(key).cloned();
@@ -404,7 +421,8 @@ impl Surface {
                 Some(m) => m,
                 None => &Still,
             };
-            paint_svg(&self.placed.svg(motion), &mut pm.as_mut(), Transform::identity())?;
+            let svg = crate::theme::with_light(self.light, || self.placed.svg(motion));
+            paint_svg(&svg, &mut pm.as_mut(), Transform::identity())?;
             self.dirty = false;
             self.raster = Some(pm);
         }
