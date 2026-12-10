@@ -9,5 +9,6 @@ pub mod library;
 pub mod merge;
 pub mod parser;
 pub mod preprocess;
+pub mod serialize;
 pub mod statements;
 pub mod value;
