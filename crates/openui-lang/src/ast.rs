@@ -1,6 +1,16 @@
 //! Expression tree produced by the parser (language.md §2).
 
 use crate::value::RefKind;
+use std::collections::HashSet;
+
+/// Binding strengths shared by the parser and the serializer; binary operators sit between
+/// ternary and unary ([`BinOp::precedence`]).
+pub(crate) const PREC_TERNARY: u8 = 1;
+pub(crate) const PREC_UNARY: u8 = 8;
+/// Member access and indexing.
+pub(crate) const PREC_MEMBER: u8 = 9;
+/// Literals, references and calls: never parenthesized.
+pub(crate) const PREC_ATOM: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
@@ -108,14 +118,17 @@ pub enum Expr {
         value: Box<Expr>,
     },
     /// A reference to a `Query(...)` or `Mutation(...)` statement, resolved at runtime.
-    RuntimeRef { name: String, kind: RefKind },
+    RuntimeRef {
+        name: String,
+        kind: RefKind,
+    },
     /// A name that did not resolve (unknown or cyclic); evaluates to null.
     Placeholder(String),
 }
 
 impl Expr {
     /// Visits this node and every node below it, parents first.
-    pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
+    pub fn walk<'e>(&'e self, f: &mut dyn FnMut(&'e Expr)) {
         f(self);
         match self {
             Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Null => {}
@@ -146,11 +159,13 @@ impl Expr {
         }
     }
 
+    /// The `$names` the expression reads, first occurrence order.
     pub fn state_refs(&self) -> Vec<String> {
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut out: Vec<String> = Vec::new();
         self.walk(&mut |e| {
             if let Expr::State(n) = e {
-                if !out.contains(n) {
+                if seen.insert(n) {
                     out.push(n.clone());
                 }
             }
