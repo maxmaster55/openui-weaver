@@ -147,11 +147,11 @@ impl Placed {
     }
 
     /// Hit regions in paint order (the overlay makes them pointer-opaque).
-    pub fn hit_rects(&self) -> Vec<Rect> {
+    pub fn hits(&self) -> Vec<(Hit, Rect)> {
         let mut out = Vec::new();
         walk(&self.root, &mut 0, &mut |n, i| {
-            if n.hit.is_some() {
-                out.push(self.rects[i]);
+            if let Some(h) = &n.hit {
+                out.push((h.clone(), self.rects[i]));
             }
         });
         out

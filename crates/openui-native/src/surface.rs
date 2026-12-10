@@ -190,8 +190,14 @@ impl Surface {
         self.placed.size.height
     }
 
-    pub fn hit_rects(&self) -> Vec<Rect> {
-        self.placed.hit_rects()
+    pub fn hits(&self) -> Vec<(Hit, Rect)> {
+        self.placed.hits()
+    }
+
+    /// Spring state of a streamed number (count-ups, chart values), for tests and hosts.
+    pub fn number(&self, key_suffix: &str) -> Option<f64> {
+        let m = self.motion.as_ref()?;
+        m.numbers.iter().find(|(k, _)| k.ends_with(key_suffix)).map(|(_, a)| a.value())
     }
 
     fn apply(&mut self, e: Edit) {
