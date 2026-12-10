@@ -205,8 +205,8 @@ impl Value {
         }
     }
 
-    /// Plain data as JSON. Elements, plans, bindings and deferred expressions are not data;
-    /// see [`crate::canonical`] for the summarized form of a rendered tree.
+    /// Plain data as JSON. Elements, plans, bindings and deferred expressions are not data:
+    /// render them with [`crate::eval::Env`] or turn them back into source with [`crate::serialize`].
     pub fn to_json(&self) -> Json {
         match self {
             Value::Null => Json::Null,
