@@ -83,7 +83,8 @@ components in OpenUI's dark tokens. Replies are parsed and evaluated by
 openui-lang, so `$state`, expressions and forms work as in OpenUI.
 
 PC control uses OpenUI `Mutation` tools. A button's `@Run(ref)` (or a task
-step named `next`) asks permission first: Allow once, Allow for this task, or
+step named `next`) asks permission first: Allow once, Allow for this task, Always allow (that kind of action, saved in
+`~/.config/weaver-overlay/always-allow`; `weaver-overlay permissions --reset` forgets them), or
 Deny. Enter allows once; Escape denies. The overlay hides before it types or
 clicks so input goes to the focused window, never itself. Tools:
 

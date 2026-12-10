@@ -118,6 +118,8 @@ impl Task {
 pub enum Permit {
     Once,
     WholeTask,
+    /// Allow this kind of action for good (the daemon saves it).
+    Always,
     Deny,
 }
 
@@ -491,7 +493,7 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
         ),
         (S::Showing { turns } | S::Error { turns, .. }, Event::Key(Key::Escape)) => dismiss(turns, false),
 
-        (S::Permitting { turns, action, task }, Event::Permit(Permit::Once) | Event::Key(Key::Enter)) => {
+        (S::Permitting { turns, action, task }, Event::Permit(Permit::Once | Permit::Always) | Event::Key(Key::Enter)) => {
             act(turns, action, task)
         }
         (S::Permitting { turns, action, task }, Event::Permit(Permit::WholeTask)) => {
