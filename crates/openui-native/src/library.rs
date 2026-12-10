@@ -46,7 +46,7 @@ const fn opt(name: &'static str, ty: Ty) -> Param {
     Param { name, ty, required: false }
 }
 
-const CONTENT: &str = "(CardHeader | TextContent | Callout | Steps | Buttons | Button | Stack | Table | Tabs | Form | BarChart | LineChart | PieChart | Image | Separator | Tag | TagBlock | Icon)";
+const CONTENT: &str = "(CardHeader | TextContent | MarkDownRenderer | Callout | TextCallout | CodeBlock | InlineHeader | Steps | Accordion | ListBlock | Buttons | Button | IconButton | Stack | Table | Tabs | Form | BarChart | LineChart | AreaChart | HorizontalBarChart | PieChart | RadialChart | SingleStackedBarChart | Image | Separator | Tag | TagBlock | Icon | Label | Text | BoldText | IconText | MetricIndicatorInline | MetricIndicatorWithStrikethrough)";
 const SIZES: Ty = Ty::Enum(&["small", "default", "large", "small-heavy", "large-heavy"]);
 const RULES: Param = opt("rules", Ty::Obj);
 
@@ -315,6 +315,155 @@ pub const COMPONENTS: &[Component] = &[
         // react-ui: (name, category?); `size` in px is ours, after them.
         params: &[req("name", Ty::Str), opt("category", Ty::Str), opt("size", Ty::Num)],
         description: "A Lucide icon by name",
+    },
+    Component {
+        name: "MarkDownRenderer",
+        params: &[req("textMarkdown", Ty::Str), opt("variant", Ty::Enum(&["clear", "card", "sunk"]))],
+        description: "Markdown text: headings, lists, bold, code",
+    },
+    Component {
+        name: "TextCallout",
+        params: &[
+            opt("variant", Ty::Enum(&["neutral", "info", "warning", "success", "danger"])),
+            opt("title", Ty::Str),
+            opt("description", Ty::Str),
+        ],
+        description: "A tinted text note",
+    },
+    Component {
+        name: "CodeBlock",
+        params: &[req("language", Ty::Str), req("codeString", Ty::Str)],
+        description: "A block of code",
+    },
+    Component {
+        name: "InlineHeader",
+        params: &[req("heading", Ty::Str), opt("description", Ty::Str)],
+        description: "A section heading with an optional description",
+    },
+    Component {
+        name: "Label",
+        params: &[req("text", Ty::Str)],
+        description: "A short label",
+    },
+    Component {
+        name: "Accordion",
+        params: &[req("items", Ty::List("AccordionItem"))],
+        description: "Collapsible sections",
+    },
+    Component {
+        name: "AccordionItem",
+        params: &[req("value", Ty::Str), req("trigger", Ty::Str), req("content", Ty::List(CONTENT))],
+        description: "One collapsible section",
+    },
+    Component {
+        name: "ListBlock",
+        params: &[
+            req("items", Ty::List("ListItem")),
+            opt("variant", Ty::Enum(&["number", "image"])),
+            opt("size", Ty::Enum(&["default", "small"])),
+        ],
+        description: "A list of items with number or image indicators",
+    },
+    Component {
+        name: "ListItem",
+        params: &[
+            req("title", Ty::Str),
+            opt("subtitle", Ty::Str),
+            opt("image", Ty::Obj),
+            opt("actionLabel", Ty::Str),
+            opt("action", Ty::Action),
+        ],
+        description: "Item in a ListBlock; clickable when it has an action",
+    },
+    Component {
+        name: "IconButton",
+        params: &[
+            req("name", Ty::Str),
+            req("icon", Ty::Ref("Icon")),
+            opt("action", Ty::Action),
+            opt("variant", Ty::Enum(&["primary", "secondary", "tertiary"])),
+            opt("size", Ty::Enum(&["extra-small", "small", "medium", "large"])),
+            opt("shape", Ty::Enum(&["square", "circle"])),
+        ],
+        description: "A button showing only an icon",
+    },
+    Component {
+        name: "Text",
+        params: &[
+            opt("variant", Ty::Enum(&["text", "number"])),
+            req("value", Ty::Str),
+            opt("subtext", Ty::Str),
+            opt("subtextVariant", Ty::Enum(&["text", "number", "metric"])),
+            opt("size", Ty::Enum(&["xs", "sm", "md", "lg"])),
+        ],
+        description: "A value with optional subtext",
+    },
+    Component {
+        name: "BoldText",
+        params: &[
+            opt("variant", Ty::Enum(&["text", "number"])),
+            req("value", Ty::Str),
+            opt("subtext", Ty::Str),
+            opt("subtextVariant", Ty::Enum(&["text", "number", "metric"])),
+            opt("size", Ty::Enum(&["xs", "sm", "md", "lg"])),
+        ],
+        description: "A bold value with optional subtext",
+    },
+    Component {
+        name: "IconText",
+        params: &[
+            req("icon", Ty::Ref("Icon")),
+            opt("iconVariant", Ty::Enum(&["neutral", "info", "success", "warning", "danger", "inverted", "filled", "soft"])),
+            opt("iconSize", Ty::Enum(&["xs", "s", "m", "l", "xl", "sm", "md", "lg"])),
+            req("title", Ty::Str),
+            opt("subtitle", Ty::Str),
+            opt("bold", Ty::Bool),
+            opt("layout", Ty::Enum(&["horizontal", "vertical"])),
+        ],
+        description: "An icon beside a title and subtitle",
+    },
+    Component {
+        name: "MetricIndicatorInline",
+        params: &[req("value", Ty::Str), opt("subtext", Ty::Str), opt("trend", Ty::Obj)],
+        description: "A metric with an up/down trend: trend is {direction: \"up\" | \"down\", value: number}",
+    },
+    Component {
+        name: "MetricIndicatorWithStrikethrough",
+        params: &[req("value", Ty::Str), opt("subtext", Ty::Str), opt("previousValue", Ty::Str), opt("trend", Ty::Obj)],
+        description: "A metric with its struck-through previous value and a trend",
+    },
+    Component {
+        name: "AreaChart",
+        params: &[
+            req("labels", Ty::List("string")),
+            req("series", Ty::List("Series")),
+            opt("variant", Ty::Enum(&["linear", "natural", "step"])),
+            opt("xLabel", Ty::Str),
+            opt("yLabel", Ty::Str),
+            opt("height", Ty::Num),
+        ],
+        description: "Filled areas over categories",
+    },
+    Component {
+        name: "HorizontalBarChart",
+        params: &[
+            req("labels", Ty::List("string")),
+            req("series", Ty::List("Series")),
+            opt("variant", Ty::Enum(&["grouped", "stacked"])),
+            opt("xLabel", Ty::Str),
+            opt("yLabel", Ty::Str),
+        ],
+        description: "Horizontal bars",
+    },
+    Component {
+        name: "RadialChart",
+        params: &[req("labels", Ty::List("string")), req("values", Ty::List("number"))],
+        description: "Values as rings",
+    },
+    Component {
+        name: "SingleStackedBarChart",
+        params: &[req("labels", Ty::List("string")), req("values", Ty::List("number"))],
+        description: "One bar split into parts of a whole",
     },
 ];
 
