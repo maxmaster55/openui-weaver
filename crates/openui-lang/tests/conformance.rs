@@ -5,6 +5,7 @@
 use openui_lang::eval::{Env, HostFn};
 use openui_lang::library::Library;
 use openui_lang::merge::merge_statements;
+use openui_lang::runtime::{ActionEvent, Runtime, ToolProvider};
 use openui_lang::serialize::json_to_openui;
 use openui_lang::validate::{parse_structured_rules, validate};
 use openui_lang::parser::{parse, Issue, ParseResult, StreamParser};
@@ -75,6 +76,18 @@ const EXPECTED_PASS: &[&str] = &[
     "streaming/003-multiline-ternary-across-chunks",
     "streaming/005-fence-arrives-late",
     "streaming/006-truncated-string-escape",
+    "interactions/actions/001-several-actions",
+    "interactions/actions/002-one-action",
+    "interactions/actions/003-event-context-any-value",
+    "interactions/actions/004-event-form-state-per-action",
+    "interactions/actions/006-query-rerun-on-state",
+    "interactions/actions/007-mutation-run",
+    "interactions/actions/008-tool-not-found-stops-plan",
+    "interactions/actions/009-custom-action",
+    "interactions/actions/010-one-action-by-reference",
+    "interactions/state/002-binding-two-way",
+    "interactions/state/003-form-scope",
+    "interactions/state/004-form-page-level",
 ];
 
 fn fixtures_root() -> PathBuf {
@@ -296,6 +309,120 @@ fn claims(want: &Json, got: &Json) -> bool {
     })
 }
 
+/// Tools answering with the fixture's canned results and logging every call.
+#[derive(Default)]
+struct CannedTools {
+    results: Vec<(String, Json)>,
+    calls: Vec<Json>,
+}
+
+impl ToolProvider for CannedTools {
+    fn call(&mut self, tool: &str, args: &Value) -> Option<Value> {
+        let result = Value::from_json(&self.results.iter().find(|(n, _)| n == tool)?.1);
+        self.calls.push(json!({"tool": tool, "args": args.to_json()}));
+        Some(result)
+    }
+}
+
+/// What the fixture library's interactive components do, as the TS harness wires them.
+enum Handler {
+    Click { label: String, action: Value },
+    Type { name: String, binding: Option<String> },
+}
+
+fn find_handler(v: &Value, form: Option<&str>, id: &str) -> Option<(Handler, Option<String>)> {
+    let el = match v {
+        Value::Arr(items) => return items.iter().find_map(|i| find_handler(i, form, id)),
+        Value::Element(el) => el,
+        _ => return None,
+    };
+    let prop = |k: &str| el.prop(k).cloned().unwrap_or(Value::Null);
+    let here = el.statement_id.as_deref() == Some(id);
+    match el.type_name.as_str() {
+        "Form" => find_handler(&prop("children"), Some(&prop("name").to_js_string()), id),
+        "Button" if here => Some((Handler::Click { label: prop("label").to_js_string(), action: prop("action") }, form.map(str::to_string))),
+        "Input" if here => {
+            let binding = match prop("value") {
+                Value::Binding(b) => Some(b.target),
+                _ => None,
+            };
+            Some((Handler::Type { name: prop("name").to_js_string(), binding }, form.map(str::to_string)))
+        }
+        "Button" | "Input" => None,
+        _ => el.props.iter().find_map(|(_, p)| find_handler(p, form, id)),
+    }
+}
+
+fn event_json(e: &ActionEvent) -> Json {
+    json!({
+        "type": e.kind,
+        "params": e.params.to_json(),
+        "humanFriendlyMessage": e.message,
+        "formState": e.form_state.to_json(),
+        "formName": e.form_name,
+    })
+}
+
+fn run_interactions(library: &Library, dir: &Path) -> Vec<String> {
+    let spec = read_json(&dir.join("interactions.json"));
+    let steps = spec["interactions"].as_array().expect("interactions list");
+    let expected = &spec["expected"];
+    let mut tools = CannedTools::default();
+    let register = |tools: &mut CannedTools, s: &Json| {
+        let name = s["tool"].as_str().expect("tool name").to_string();
+        tools.results.retain(|(n, _)| *n != name);
+        tools.results.push((name, s["result"].clone()));
+    };
+    let leading = steps.iter().take_while(|s| s.get("tool").is_some()).count();
+    steps[..leading].iter().for_each(|s| register(&mut tools, s));
+    let program = fs::read_to_string(dir.join("input.oui")).expect("input.oui");
+    let mut rt = Runtime::mount(parse(&program, library), library, FUNCTIONS, &mut tools);
+    let mut events = Vec::new();
+    let mut diffs = Vec::new();
+    for (i, s) in steps.iter().enumerate().skip(leading) {
+        if s.get("tool").is_some() {
+            register(&mut tools, s);
+            continue;
+        }
+        let (id, text) = match (&s["click"], &s["type"]) {
+            (Json::String(id), _) => (id.as_str(), ""),
+            (_, Json::Array(pair)) => (pair[0].as_str().expect("type id"), pair[1].as_str().expect("type text")),
+            _ => panic!("step {i}: unknown interaction {s}"),
+        };
+        let tree = rt.tree().map(|el| Value::Element(Box::new(el))).unwrap_or(Value::Null);
+        match (find_handler(&tree, None, id), s.get("click").is_some()) {
+            (Some((Handler::Click { label, action }, form)), true) => events.extend(rt.trigger(&label, form.as_deref(), &action, &mut tools)),
+            (Some((Handler::Type { binding: Some(target), .. }, _)), false) => rt.set(&target, Value::Str(text.into()), &mut tools),
+            (Some((Handler::Type { name, binding: None }, form)), false) => {
+                rt.set_field(form.as_deref(), "input", &name, Value::Str(text.into()), &mut tools)
+            }
+            _ => {
+                diffs.push(format!("step {i}: nothing rendered for {id}"));
+                break;
+            }
+        }
+    }
+    let got: Vec<Json> = events.iter().map(event_json).collect();
+    let want = expected["events"].as_array().cloned().unwrap_or_default();
+    let events_ok = want.len() == got.len()
+        && want.iter().zip(&got).all(|(w, g)| w.as_object().expect("event").iter().all(|(k, v)| g.get(k).unwrap_or(&Json::Null) == v));
+    if !events_ok {
+        diffs.push(format!("events: expected {}, got {}", Json::Array(want), Json::Array(got)));
+    }
+    for (key, v) in expected["state"].as_object().into_iter().flatten() {
+        let got = rt.get(key).to_json();
+        if got != *v {
+            diffs.push(format!("state {key}: expected {v}, got {got}"));
+        }
+    }
+    let mut calls = tools.calls;
+    calls.dedup();
+    if let Some(want) = expected.get("toolCalls").filter(|w| **w != Json::Array(calls.clone())) {
+        diffs.push(format!("toolCalls: expected {want}, got {}", Json::Array(calls)));
+    }
+    diffs
+}
+
 fn dirs(path: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = fs::read_dir(path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -343,6 +470,18 @@ fn conformance() {
             rows.push((id, outcome, diffs));
         }
     }
+    for area in dirs(&root) {
+        for dir in dirs(&area).into_iter().filter(|d| d.join("interactions.json").exists()) {
+            let id = format!("interactions/{}/{}", area.file_name().unwrap().to_string_lossy(), dir.file_name().unwrap().to_string_lossy());
+            let caught = std::panic::catch_unwind(|| run_interactions(&harness.library, &dir));
+            let diffs = caught.unwrap_or_else(|p| {
+                let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                vec![format!("panic: {}", msg.unwrap_or_default())]
+            });
+            let outcome = if diffs.is_empty() { Outcome::Pass } else { Outcome::Fail };
+            rows.push((id, outcome, diffs));
+        }
+    }
 
     let mut areas: Vec<(String, [usize; 2])> = Vec::new();
     for (id, outcome, diffs) in &rows {
@@ -367,9 +506,9 @@ fn conformance() {
     }
     let total = rows.len();
     let passed = rows.iter().filter(|r| r.1 == Outcome::Pass).count();
-    println!("\narea        pass fail");
+    println!("\narea          pass fail");
     for (area, [p, f]) in &areas {
-        println!("{area:<11} {p:>4} {f:>4}");
+        println!("{area:<13} {p:>4} {f:>4}");
     }
     println!("conformance: {passed}/{total} pass");
 
