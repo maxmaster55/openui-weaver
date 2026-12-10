@@ -1,0 +1,154 @@
+//! Expression tree produced by the parser (language.md §2).
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Ge,
+    Le,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Gt => ">",
+            BinOp::Lt => "<",
+            BinOp::Ge => ">=",
+            BinOp::Le => "<=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+
+    pub fn precedence(self) -> u8 {
+        match self {
+            BinOp::Or => 2,
+            BinOp::And => 3,
+            BinOp::Eq | BinOp::Ne => 4,
+            BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le => 5,
+            BinOp::Add | BinOp::Sub => 6,
+            BinOp::Mul | BinOp::Div | BinOp::Rem => 7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Not,
+    Neg,
+}
+
+/// How a call was written: `Name(...)` or `@Name(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSyntax {
+    Plain,
+    At,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Str(String),
+    Num(f64),
+    Bool(bool),
+    Null,
+    Arr(Vec<Expr>),
+    Obj(Vec<(String, Expr)>),
+    /// A statement name (or an `@Each` loop variable).
+    Ref(String),
+    /// `$name`.
+    State(String),
+    Call {
+        name: String,
+        syntax: CallSyntax,
+        args: Vec<Expr>,
+    },
+    Bin {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Unary {
+        op: UnOp,
+        operand: Box<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
+    },
+    Member {
+        obj: Box<Expr>,
+        field: String,
+    },
+    Index {
+        obj: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// `$name = expr`, an inline assignment (bindable props with a transform).
+    Assign {
+        target: String,
+        value: Box<Expr>,
+    },
+}
+
+impl Expr {
+    /// Visits this node and every node below it, parents first.
+    pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
+        f(self);
+        match self {
+            Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Null => {}
+            Expr::Ref(_) | Expr::State(_) => {}
+            Expr::Arr(items) => items.iter().for_each(|e| e.walk(f)),
+            Expr::Obj(entries) => entries.iter().for_each(|(_, e)| e.walk(f)),
+            Expr::Call { args, .. } => args.iter().for_each(|e| e.walk(f)),
+            Expr::Bin { left, right, .. } => {
+                left.walk(f);
+                right.walk(f);
+            }
+            Expr::Unary { operand, .. } => operand.walk(f),
+            Expr::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => {
+                cond.walk(f);
+                then.walk(f);
+                otherwise.walk(f);
+            }
+            Expr::Member { obj, .. } => obj.walk(f),
+            Expr::Index { obj, index } => {
+                obj.walk(f);
+                index.walk(f);
+            }
+            Expr::Assign { value, .. } => value.walk(f),
+        }
+    }
+
+    pub fn state_refs(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        self.walk(&mut |e| {
+            if let Expr::State(n) = e {
+                if !out.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+        });
+        out
+    }
+}

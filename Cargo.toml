@@ -1,4 +1,19 @@
 [workspace]
 resolver = "2"
-# A glob so sibling crates (openui-lang, openui-weaver) join without editing this file.
 members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/maxmaster55/openui-weaver"
+
+[workspace.dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
