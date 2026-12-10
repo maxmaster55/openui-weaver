@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/openui-lang"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/maxmaster55/openui-weaver"
+
+[workspace.dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
