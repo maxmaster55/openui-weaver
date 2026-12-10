@@ -7,7 +7,7 @@ use openui_lang::value::{js_number_string, Element, Value};
 use weaver_charts::{Chart, Theme};
 use weaver_layout::{Align, Insets, Justify, Style};
 
-use crate::node::{text_tail, text_width, Anchor, Field, Hit, Look, Node};
+use crate::node::{text_lines, text_width, Anchor, Field, Hit, Look, Node};
 use crate::surface::Focus;
 use crate::theme::*;
 
@@ -577,35 +577,70 @@ fn button(b: &Element, form: Option<&str>) -> Node {
 
 fn field_box(w: f64, h: f64, focused: bool, kids: Vec<Node>, style: Style) -> Node {
     let stroke = if focused { ACCENT } else { BORDER_INTERACTIVE };
-    Node::boxed(style.size(w, h).padding(pad(0.0, SPACE_M)), Some(SUNK), Some(stroke), RADIUS_M, kids)
+    Node::boxed(style.size(w, h).padding(pad(0.0, SPACE_M)), Some(SUNK), Some(stroke), RADIUS_M, kids).clipped()
 }
+
+/// A host that keeps the keyboard itself (the overlay's prompt) ends a field's
+/// value with this to show its caret. Inter has no such glyph, and a fallback
+/// font would draw that whole line wider than it was measured, so the field
+/// draws its own caret instead.
+const HOST_CARET: char = '▏';
+
+/// Lines an Input grows to before it scrolls.
+const INPUT_MAX_LINES: usize = 4;
 
 fn text_field(e: &Element, field: Field, value: &Value, editing: bool, w: f64, rows: usize) -> Node {
     let inner = w - 2.0 * SPACE_M;
-    let raw = if value.is_null() { String::new() } else { value.to_js_string() };
+    let mut raw = if value.is_null() { String::new() } else { value.to_js_string() };
+    let editing = editing || raw.ends_with(HOST_CARET);
+    if raw.ends_with(HOST_CARET) {
+        raw.pop();
+    }
     let shown = if s(e, "type") == Some("password") { "•".repeat(raw.chars().count()) } else { raw };
     let (text, color) = if shown.is_empty() { (s(e, "placeholder").unwrap_or("").to_string(), TEXT_DISABLED) } else { (shown, TEXT) };
     let caret = || Node::boxed(Style::new().size(1.5, 18.0), Some(TEXT), None, 0.0, Vec::new());
-    if rows == 1 {
-        // A long value scrolls: keep the tail that fits, as a focused input does.
-        let tail = text_tail(&text, LABEL_SM, inner - 4.0);
+    let ty = if rows == 1 { LABEL_SM } else { BODY_SM };
+    // Leave room for the caret after the last line.
+    let mut lines = text_lines(&text, ty, inner - 4.0);
+    if rows == 1 && lines.len() <= 1 {
         let mut kids = vec![];
         if editing && color == TEXT_DISABLED {
             kids.push(caret());
         }
-        kids.push(Node::label(tail, LABEL_SM, color));
+        kids.push(Node::label(lines.first().map_or("", String::as_str), LABEL_SM, color));
         if editing && color == TEXT {
             kids.push(caret());
         }
         return field_box(w, 40.0, editing, kids, Style::row().align(Align::Center).gap(1.0)).hit(Hit::Edit(field));
     }
-    let h = rows as f64 * BODY_SM.line() + 2.0 * SPACE_S;
-    let mut kids = vec![Node::text(&text, BODY_SM, color, inner)];
-    if editing {
-        kids.push(caret());
+    // An Input grows to a few lines, a TextArea keeps its rows; past that the
+    // field scrolls to the end, where typing happens.
+    let shown_rows = if rows == 1 { lines.len().min(INPUT_MAX_LINES) } else { rows };
+    let hidden = lines.len().saturating_sub(shown_rows);
+    if rows == 1 || editing {
+        lines.drain(..hidden);
+    } else {
+        lines.truncate(shown_rows);
     }
-    field_box(w, h, editing, kids, Style::column().padding(pad(SPACE_S, SPACE_M)))
-        .hit(Hit::Edit(field))
+    let last = lines.len().saturating_sub(1);
+    let kids = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let line = Node::label(l, ty, color);
+            if editing && i == last {
+                Node::group(Style::row().align(Align::Center).gap(1.0), vec![line, caret()])
+            } else {
+                line
+            }
+        })
+        .collect();
+    let (h, style) = if rows == 1 {
+        (40.0 + (shown_rows - 1) as f64 * ty.line(), Style::column().justify(Justify::Center))
+    } else {
+        (rows as f64 * ty.line() + 2.0 * SPACE_S, Style::column().padding(pad(SPACE_S, SPACE_M)))
+    };
+    field_box(w, h, editing, kids, style).hit(Hit::Edit(field))
 }
 
 fn select(e: &Element, field: &Field, value: &Value, open: bool, w: f64) -> Node {
