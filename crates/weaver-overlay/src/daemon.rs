@@ -580,7 +580,7 @@ impl Daemon {
                 ..
             } => {
                 let question = (!turns.is_empty())
-                    .then(|| self.state.question().map(str::to_owned))
+                    .then(|| self.state.asked().map(str::to_owned))
                     .flatten();
                 self.view.set(
                     Card::Prompt {
@@ -592,7 +592,7 @@ impl Daemon {
                 )
             }
             State::Asking { .. } => {
-                let q = self.state.question().unwrap_or_default().to_owned();
+                let q = self.state.asked().unwrap_or_default().to_owned();
                 let progress = self.state.task().map(|t| {
                     format!(
                         "Step {} · {}",
@@ -611,7 +611,7 @@ impl Daemon {
                 )
             }
             State::Running { action, .. } => {
-                let q = self.state.question().unwrap_or_default().to_owned();
+                let q = self.state.asked().unwrap_or_default().to_owned();
                 self.view.set(Card::Thinking { question: q, progress: Some(format!("{} · Esc to stop", action.describe())) }, vec![])
             }
             State::Permitting { action, .. } => self.view.set(
@@ -642,7 +642,7 @@ impl Daemon {
         shown.or_else(|e| {
             // The card says it in plain words; the details go to the log.
             eprintln!("weaver-overlay: {e}");
-            let retry = self.state.question().map(str::to_owned);
+            let retry = self.state.asked().map(str::to_owned);
             self.view.set(Card::Error { message: e, retry }, vec![])
         })
     }
