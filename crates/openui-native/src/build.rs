@@ -7,7 +7,7 @@ use openui_lang::value::{js_number_string, Element, Value};
 use weaver_charts::{Chart, Theme};
 use weaver_layout::{Align, Insets, Justify, Style};
 
-use crate::node::{text_width, Anchor, Field, Hit, Look, Node};
+use crate::node::{text_tail, text_width, Anchor, Field, Hit, Look, Node};
 use crate::surface::Focus;
 use crate::theme::*;
 
@@ -588,15 +588,12 @@ fn text_field(e: &Element, field: Field, value: &Value, editing: bool, w: f64, r
     let caret = || Node::boxed(Style::new().size(1.5, 18.0), Some(TEXT), None, 0.0, Vec::new());
     if rows == 1 {
         // A long value scrolls: keep the tail that fits, as a focused input does.
-        let mut tail = text.clone();
-        while text_width(&tail, LABEL_SM) > inner - 4.0 && !tail.is_empty() {
-            tail.remove(0);
-        }
+        let tail = text_tail(&text, LABEL_SM, inner - 4.0);
         let mut kids = vec![];
         if editing && color == TEXT_DISABLED {
             kids.push(caret());
         }
-        kids.push(Node::label(&tail, LABEL_SM, color));
+        kids.push(Node::label(tail, LABEL_SM, color));
         if editing && color == TEXT {
             kids.push(caret());
         }

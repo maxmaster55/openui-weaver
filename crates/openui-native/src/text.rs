@@ -86,51 +86,69 @@ impl Fonts {
         &self.resolver
     }
 
-    /// Width of `s` at `px`, tracking included, as usvg lays it out.
-    pub fn width(&self, s: &str, px: f64, w: Weight) -> f64 {
+    /// Per-character advances at `px`, tracking included, as usvg lays them out.
+    /// Widths are additive, so callers can accumulate them instead of
+    /// re-measuring a growing string.
+    fn advances(&self, px: f64, w: Weight) -> impl Fn(char) -> f64 + '_ {
         let (data, index) = &self.faces[w as usize];
         let font = FontRef::from_index(data, *index).expect("checked when loaded");
         let map = font.charmap();
         let metrics = font.glyph_metrics(Size::new(px as f32), LocationRef::default());
-        let n = s.chars().count();
         // A glyph Inter lacks (emoji) is drawn from a fallback font; half an
         // em is close enough for wrapping it.
-        let advance: f64 = s
-            .chars()
-            .map(|c| {
-                map.map(c)
-                    .and_then(|g| metrics.advance_width(g))
-                    .unwrap_or(px as f32 * 0.5) as f64
-            })
-            .sum();
-        advance + TRACKING_EM * px * n as f64
+        move |c| f64::from(map.map(c).and_then(|g| metrics.advance_width(g)).unwrap_or(px as f32 * 0.5)) + TRACKING_EM * px
+    }
+
+    /// Width of `s` at `px`, tracking included, as usvg lays it out.
+    pub fn width(&self, s: &str, px: f64, w: Weight) -> f64 {
+        s.chars().map(self.advances(px, w)).sum()
+    }
+
+    /// The longest tail of `s` no wider than `max` (a scrolled single-line field).
+    pub(crate) fn tail<'s>(&self, s: &'s str, px: f64, w: Weight, max: f64) -> &'s str {
+        let advance = self.advances(px, w);
+        let mut used = 0.0;
+        for (i, c) in s.char_indices().rev() {
+            used += advance(c);
+            if used > max {
+                return &s[i + c.len_utf8()..];
+            }
+        }
+        s
     }
 
     /// Break `s` into lines no wider than `max`, at spaces; a word longer
     /// than a line is broken between characters. `\n` always breaks.
-    pub fn wrap(&self, s: &str, px: f64, w: Weight, max: f64) -> Vec<String> {
+    pub(crate) fn wrap(&self, s: &str, px: f64, w: Weight, max: f64) -> Vec<String> {
+        let advance = self.advances(px, w);
+        let space = advance(' ');
         let mut lines = Vec::new();
         for para in s.split('\n') {
             let mut line = String::new();
+            let mut used = 0.0;
             for word in para.split_whitespace() {
-                let candidate = if line.is_empty() {
-                    word.to_owned()
-                } else {
-                    format!("{line} {word}")
-                };
-                if self.width(&candidate, px, w) <= max {
-                    line = candidate;
+                let width: f64 = word.chars().map(&advance).sum();
+                let gap = if line.is_empty() { 0.0 } else { space };
+                if used + gap + width <= max {
+                    if !line.is_empty() {
+                        line.push(' ');
+                    }
+                    line.push_str(word);
+                    used += gap + width;
                     continue;
                 }
                 if !line.is_empty() {
                     lines.push(std::mem::take(&mut line));
+                    used = 0.0;
                 }
                 for c in word.chars() {
-                    line.push(c);
-                    if self.width(&line, px, w) > max && line.chars().count() > 1 {
-                        line.pop();
-                        lines.push(std::mem::replace(&mut line, c.to_string()));
+                    let a = advance(c);
+                    if used + a > max && !line.is_empty() {
+                        lines.push(std::mem::take(&mut line));
+                        used = 0.0;
                     }
+                    line.push(c);
+                    used += a;
                 }
             }
             lines.push(line);
@@ -161,5 +179,23 @@ mod tests {
         assert!(lines
             .iter()
             .all(|l| f.width(l, 16.0, Weight::Regular) <= 120.0));
+    }
+
+    #[test]
+    fn long_text_wraps_and_trims_in_linear_time() {
+        let f = fonts().unwrap();
+        let text = "lorem ipsum dolor sit amet ".repeat(20_000);
+        let start = std::time::Instant::now();
+        let lines = f.wrap(&text, 14.0, Weight::Regular, 300.0);
+        let tail = f.tail(&text, 14.0, Weight::Regular, 300.0);
+        // Quadratic re-measuring took minutes at this size; linear is milliseconds.
+        assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+        assert!(lines.len() > 1000 && lines.iter().all(|l| f.width(l, 14.0, Weight::Regular) <= 300.0 + 1e-6));
+        assert_eq!(lines.join(" "), text.trim_end(), "no word dropped");
+        assert!(text.ends_with(tail) && f.width(tail, 14.0, Weight::Regular) <= 300.0);
+        let longer = &text[text.len() - tail.len() - 1..];
+        assert!(f.width(longer, 14.0, Weight::Regular) > 300.0, "the tail is the longest that fits");
+        let word = "x".repeat(500);
+        assert!(f.wrap(&word, 14.0, Weight::Regular, 50.0).iter().all(|l| !l.is_empty()));
     }
 }

@@ -103,6 +103,11 @@ pub fn text_width(s: &str, ty: Type) -> f64 {
     fonts().expect("fonts are checked when a Surface is created").width(s, ty.0, ty.2)
 }
 
+/// The longest tail of `s` that fits in `max`.
+pub fn text_tail(s: &str, ty: Type, max: f64) -> &str {
+    fonts().expect("fonts are checked when a Surface is created").tail(s, ty.0, ty.2, max)
+}
+
 /// A laid-out tree: every node's rectangle in pre-order, relative to the root.
 pub struct Placed {
     pub root: Node,
