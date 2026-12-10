@@ -1,0 +1,405 @@
+//! The components openui-native draws, with react-ui's prop order
+//! (`packages/react-ui/src/genui-lib/*/schema.ts`). One table feeds the
+//! openui-lang `Library` (positional arguments → props, `$binding` props), the
+//! renderer's coverage check and the model prompt, so they cannot drift apart.
+
+use std::sync::OnceLock;
+
+use openui_lang::library::Library;
+use serde_json::{json, Map, Value as Json};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Ty {
+    Str,
+    Num,
+    Bool,
+    Any,
+    Obj,
+    /// An array, written in the prompt as `<item>[]`.
+    List(&'static str),
+    Enum(&'static [&'static str]),
+    Action,
+    /// A two-way `$binding<…>` prop.
+    Bind(&'static str),
+    /// One component (`CardHeader`, `Buttons`, …).
+    Ref(&'static str),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Param {
+    pub name: &'static str,
+    pub ty: Ty,
+    pub required: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Component {
+    pub name: &'static str,
+    pub params: &'static [Param],
+    pub description: &'static str,
+}
+
+const fn req(name: &'static str, ty: Ty) -> Param {
+    Param { name, ty, required: true }
+}
+const fn opt(name: &'static str, ty: Ty) -> Param {
+    Param { name, ty, required: false }
+}
+
+const CONTENT: &str = "(CardHeader | TextContent | Callout | Steps | Buttons | Button | Stack | Table | Tabs | Form | BarChart | LineChart | PieChart | Image | Separator | Tag | TagBlock | Icon)";
+const SIZES: Ty = Ty::Enum(&["small", "default", "large", "small-heavy", "large-heavy"]);
+const RULES: Param = opt("rules", Ty::Obj);
+
+pub const COMPONENTS: &[Component] = &[
+    Component {
+        name: "Card",
+        params: &[req("children", Ty::List(CONTENT)), opt("variant", Ty::Enum(&["card", "sunk", "clear"]))],
+        description: "A surface that groups content",
+    },
+    Component {
+        name: "CardHeader",
+        params: &[opt("title", Ty::Str), opt("subtitle", Ty::Str)],
+        description: "A title and subtitle",
+    },
+    Component {
+        name: "TextContent",
+        params: &[req("text", Ty::Str), opt("size", SIZES)],
+        description: "A paragraph",
+    },
+    Component {
+        name: "Callout",
+        params: &[
+            req("variant", Ty::Enum(&["info", "warning", "error", "success", "neutral"])),
+            req("title", Ty::Str),
+            req("description", Ty::Str),
+        ],
+        description: "A highlighted message",
+    },
+    Component {
+        name: "Steps",
+        params: &[req("items", Ty::List("StepsItem"))],
+        description: "Numbered steps",
+    },
+    Component {
+        name: "StepsItem",
+        params: &[req("title", Ty::Str), req("details", Ty::Str)],
+        description: "One step",
+    },
+    Component {
+        name: "Buttons",
+        params: &[req("buttons", Ty::List("Button")), opt("direction", Ty::Enum(&["row", "column"]))],
+        description: "A group of buttons",
+    },
+    Component {
+        name: "Button",
+        params: &[
+            req("label", Ty::Str),
+            opt("action", Ty::Action),
+            opt("variant", Ty::Enum(&["primary", "secondary", "tertiary"])),
+            opt("type", Ty::Enum(&["normal", "destructive"])),
+            opt("size", Ty::Enum(&["extra-small", "small", "medium", "large"])),
+        ],
+        description: "A clickable button; without an action it sends its label to the assistant",
+    },
+    Component {
+        name: "Stack",
+        params: &[
+            req("children", Ty::List("any")),
+            opt("direction", Ty::Enum(&["row", "column"])),
+            opt("gap", Ty::Enum(&["none", "xs", "s", "m", "l", "xl", "2xl"])),
+            opt("align", Ty::Enum(&["start", "center", "end", "stretch", "baseline"])),
+            opt("justify", Ty::Enum(&["start", "center", "end", "between", "around", "evenly"])),
+            opt("wrap", Ty::Bool),
+        ],
+        description: "Lays out children in a column or a row",
+    },
+    Component {
+        name: "Table",
+        params: &[req("columns", Ty::List("Col"))],
+        description: "A table built from columns",
+    },
+    Component {
+        name: "Col",
+        params: &[req("label", Ty::Str), opt("data", Ty::Any), opt("type", Ty::Enum(&["string", "number", "action"]))],
+        description: "One table column: a header and its cell values",
+    },
+    Component {
+        name: "Tabs",
+        params: &[req("items", Ty::List("TabItem"))],
+        description: "Tabbed panels",
+    },
+    Component {
+        name: "TabItem",
+        params: &[req("value", Ty::Str), req("trigger", Ty::Str), req("content", Ty::List(CONTENT))],
+        description: "One tab: its trigger label and content",
+    },
+    Component {
+        name: "Form",
+        params: &[req("name", Ty::Str), opt("buttons", Ty::Ref("Buttons")), opt("fields", Ty::List("FormControl"))],
+        description: "Fields whose values travel with the form's button actions",
+    },
+    Component {
+        name: "FormControl",
+        params: &[
+            req("label", Ty::Str),
+            req("input", Ty::Ref("Input | TextArea | Select | CheckBoxGroup | RadioGroup | SwitchGroup | Slider")),
+            opt("hint", Ty::Str),
+        ],
+        description: "A labelled form field",
+    },
+    Component {
+        name: "Input",
+        params: &[
+            req("name", Ty::Str),
+            opt("placeholder", Ty::Str),
+            opt("type", Ty::Enum(&["text", "email", "password", "number", "url"])),
+            RULES,
+            opt("value", Ty::Bind("string")),
+        ],
+        description: "A one-line text field",
+    },
+    Component {
+        name: "TextArea",
+        params: &[req("name", Ty::Str), opt("placeholder", Ty::Str), opt("rows", Ty::Num), RULES, opt("value", Ty::Bind("string"))],
+        description: "A multi-line text field",
+    },
+    Component {
+        name: "Select",
+        params: &[
+            req("name", Ty::Str),
+            req("items", Ty::List("SelectItem")),
+            opt("placeholder", Ty::Str),
+            RULES,
+            opt("value", Ty::Bind("string")),
+        ],
+        description: "A dropdown",
+    },
+    Component {
+        name: "SelectItem",
+        params: &[req("value", Ty::Str), req("label", Ty::Str)],
+        description: "One dropdown option",
+    },
+    Component {
+        name: "CheckBoxGroup",
+        params: &[req("name", Ty::Str), req("items", Ty::List("CheckBoxItem")), RULES, opt("value", Ty::Bind("{[name]: boolean}"))],
+        description: "Checkboxes",
+    },
+    Component {
+        name: "CheckBoxItem",
+        params: &[req("label", Ty::Str), req("description", Ty::Str), req("name", Ty::Str), opt("defaultChecked", Ty::Bool)],
+        description: "One checkbox",
+    },
+    Component {
+        name: "RadioGroup",
+        params: &[
+            req("name", Ty::Str),
+            req("items", Ty::List("RadioItem")),
+            opt("defaultValue", Ty::Str),
+            RULES,
+            opt("value", Ty::Bind("string")),
+        ],
+        description: "Pick one option",
+    },
+    Component {
+        name: "RadioItem",
+        params: &[req("label", Ty::Str), req("description", Ty::Str), req("value", Ty::Str)],
+        description: "One radio option",
+    },
+    Component {
+        name: "SwitchGroup",
+        params: &[
+            req("name", Ty::Str),
+            req("items", Ty::List("SwitchItem")),
+            opt("variant", Ty::Enum(&["clear", "card", "sunk"])),
+            opt("value", Ty::Bind("{[name]: boolean}")),
+        ],
+        description: "On/off switches",
+    },
+    Component {
+        name: "SwitchItem",
+        params: &[opt("label", Ty::Str), opt("description", Ty::Str), req("name", Ty::Str), opt("defaultChecked", Ty::Bool)],
+        description: "One switch",
+    },
+    Component {
+        name: "Slider",
+        params: &[
+            req("name", Ty::Str),
+            req("variant", Ty::Enum(&["continuous", "discrete"])),
+            req("min", Ty::Num),
+            req("max", Ty::Num),
+            opt("step", Ty::Num),
+            opt("defaultValue", Ty::List("number")),
+            opt("label", Ty::Str),
+            RULES,
+            opt("value", Ty::Bind("number[]")),
+        ],
+        description: "A range slider",
+    },
+    Component {
+        name: "BarChart",
+        params: &[
+            req("labels", Ty::List("string")),
+            req("series", Ty::List("Series")),
+            opt("variant", Ty::Enum(&["grouped", "stacked"])),
+            opt("xLabel", Ty::Str),
+            opt("yLabel", Ty::Str),
+            opt("height", Ty::Num),
+        ],
+        description: "Vertical bars",
+    },
+    Component {
+        name: "LineChart",
+        params: &[
+            req("labels", Ty::List("string")),
+            req("series", Ty::List("Series")),
+            opt("variant", Ty::Enum(&["linear", "natural", "step"])),
+            opt("xLabel", Ty::Str),
+            opt("yLabel", Ty::Str),
+            opt("height", Ty::Num),
+        ],
+        description: "Lines over categories",
+    },
+    Component {
+        name: "Series",
+        params: &[req("category", Ty::Str), req("values", Ty::List("number"))],
+        description: "One named data series",
+    },
+    Component {
+        name: "PieChart",
+        params: &[
+            req("labels", Ty::List("string")),
+            req("values", Ty::List("number")),
+            opt("variant", Ty::Enum(&["pie", "donut"])),
+            opt("appearance", Ty::Enum(&["circular", "semiCircular"])),
+        ],
+        description: "Parts of a whole",
+    },
+    Component {
+        name: "Image",
+        params: &[req("alt", Ty::Str), opt("src", Ty::Str)],
+        description: "An image",
+    },
+    Component {
+        name: "Separator",
+        params: &[opt("orientation", Ty::Enum(&["horizontal", "vertical"])), opt("decorative", Ty::Bool)],
+        description: "A divider line",
+    },
+    Component {
+        name: "Tag",
+        params: &[
+            req("text", Ty::Str),
+            opt("icon", Ty::Ref("Icon")),
+            opt("size", Ty::Enum(&["sm", "md", "lg"])),
+            opt("variant", Ty::Enum(&["neutral", "info", "success", "warning", "danger"])),
+        ],
+        description: "A small label",
+    },
+    Component {
+        name: "TagBlock",
+        params: &[req("tags", Ty::List("Tag"))],
+        description: "A wrapping row of tags",
+    },
+    Component {
+        name: "Icon",
+        params: &[req("name", Ty::Str), opt("size", Ty::Num)],
+        description: "A Lucide icon by name",
+    },
+];
+
+pub fn component(name: &str) -> Option<&'static Component> {
+    COMPONENTS.iter().find(|c| c.name == name)
+}
+
+fn ty_prompt(ty: Ty) -> String {
+    match ty {
+        Ty::Str => "string".into(),
+        Ty::Num => "number".into(),
+        Ty::Bool => "boolean".into(),
+        Ty::Any => "any".into(),
+        Ty::Obj => "{}".into(),
+        Ty::List(item) => format!("{item}[]"),
+        Ty::Enum(vs) => vs.iter().map(|v| format!("\"{v}\"")).collect::<Vec<_>>().join(" | "),
+        Ty::Action => "ActionExpression".into(),
+        Ty::Bind(t) => format!("$binding<{t}>"),
+        Ty::Ref(r) => r.into(),
+    }
+}
+
+fn ty_schema(ty: Ty) -> Json {
+    match ty {
+        Ty::Str | Ty::Bind("string") => json!({"type": "string"}),
+        Ty::Num => json!({"type": "number"}),
+        Ty::Bool => json!({"type": "boolean"}),
+        Ty::Obj => json!({"type": "object"}),
+        Ty::List(_) => json!({"type": "array"}),
+        Ty::Enum(vs) => json!({"type": "string", "enum": vs}),
+        Ty::Action => json!({"$ref": "#/$defs/ActionExpression"}),
+        Ty::Any | Ty::Bind(_) | Ty::Ref(_) => json!({}),
+    }
+}
+
+impl Component {
+    /// The OpenUI Lang prompt notation, e.g. `Tag(text: string, size?: "sm" | "md")`.
+    pub fn signature(&self) -> String {
+        let params: Vec<String> = self
+            .params
+            .iter()
+            .map(|p| format!("{}{}: {}", p.name, if p.required { "" } else { "?" }, ty_prompt(p.ty)))
+            .collect();
+        format!("{}({})", self.name, params.join(", "))
+    }
+
+    fn schema(&self) -> Json {
+        let props: Map<String, Json> = self.params.iter().map(|p| (p.name.to_string(), ty_schema(p.ty))).collect();
+        let required: Vec<&str> = self.params.iter().filter(|p| p.required).map(|p| p.name).collect();
+        json!({"type": "object", "description": self.description, "properties": props, "required": required})
+    }
+}
+
+/// A `library.json` for `components` with `root` as the root type; hosts add their own
+/// components (the overlay's screen anchors) next to [`COMPONENTS`].
+pub fn library_json(root: &str, components: &[Component]) -> Json {
+    let mut defs = Map::new();
+    let mut listed = Map::new();
+    let mut signatures = Map::new();
+    for c in components {
+        defs.insert(c.name.into(), c.schema());
+        listed.insert(c.name.into(), json!({"$ref": format!("#/$defs/{}", c.name)}));
+        signatures.insert(c.name.into(), json!({"signature": c.signature(), "description": c.description}));
+    }
+    defs.insert(
+        "ActionExpression".into(),
+        json!({"anyOf": [
+            {"type": "object", "properties": {"type": {"type": "string", "const": "open_url"}, "url": {"type": "string"}}, "required": ["type", "url"]},
+            {"type": "object", "properties": {"type": {"type": "string", "const": "continue_conversation"}, "context": {"type": "string"}}, "required": ["type"]},
+            {"type": "object", "properties": {"type": {"type": "string"}, "params": {"type": "object"}}, "required": ["type"]}
+        ]}),
+    );
+    json!({
+        "id": "openui-native",
+        "version": "1",
+        "root": root,
+        "schema": {"properties": listed, "$defs": defs, "functions": {}, "actions": {}},
+        "components": signatures,
+    })
+}
+
+/// openui-native's own library, rooted at `Stack` like react-ui's.
+pub fn library() -> &'static Library {
+    static LIB: OnceLock<Library> = OnceLock::new();
+    LIB.get_or_init(|| Library::from_json(&library_json("Stack", COMPONENTS)).expect("the component table is a valid library"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signatures_mark_bindings() {
+        assert_eq!(
+            component("Input").unwrap().signature(),
+            "Input(name: string, placeholder?: string, type?: \"text\" | \"email\" | \"password\" | \"number\" | \"url\", rules?: {}, value?: $binding<string>)"
+        );
+        assert!(library().component("Slider").is_some());
+    }
+}

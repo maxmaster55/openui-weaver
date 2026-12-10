@@ -1,0 +1,1 @@
+root = Stack([Steps([StepsItem("Install", "cargo add openui-native"), StepsItem("Parse", "Feed the reply to StreamParser."), StepsItem("Draw", "Surface::frame gives you pixels.")])])

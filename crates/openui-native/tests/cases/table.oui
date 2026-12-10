@@ -1,0 +1,1 @@
+root = Stack([Table([Col("Region", ["EMEA", "Americas", "APAC"]), Col("Revenue", [1250000, 980000, 640000], "number"), Col("Growth %", [12.5, 4.2, -1.8], "number")])])

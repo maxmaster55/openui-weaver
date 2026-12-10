@@ -1,0 +1,1 @@
+root = Stack([BarChart(["Jan", "Feb", "Mar", "Apr"], [Series("2025", [12, 19, 8, 15]), Series("2026", [14, 22, 11, 18])], "grouped", "Month", "Orders"), LineChart(["Mon", "Tue", "Wed", "Thu", "Fri"], [Series("Latency", [120, 95, 140, 88, 101])], "natural"), PieChart(["Rust", "TS", "Python"], [55, 30, 15], "donut")], "column", "l")

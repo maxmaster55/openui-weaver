@@ -1,0 +1,5 @@
+root = Stack([card])
+card = Card([header, body, tags], "card")
+header = CardHeader("Weekly summary", "Mon 1 – Sun 7 December")
+body = TextContent("Revenue grew across every region, led by EMEA. Churn held flat.", "default")
+tags = TagBlock([Tag("On track", Icon("circle-check"), "md", "success"), Tag("Q4", null, "sm", "neutral"), Tag("Review", null, "md", "warning")])

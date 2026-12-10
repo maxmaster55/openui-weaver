@@ -1,0 +1,1 @@
+root = Stack([Buttons([Button("Primary", null, "primary"), Button("Secondary", null, "secondary"), Button("Tertiary", null, "tertiary"), Button("Delete", null, "primary", "destructive")]), Buttons([Button("Small", null, "secondary", "normal", "small"), Button("Large", null, "primary", "normal", "large")], "row")])

@@ -1,0 +1,1 @@
+root = Stack([Stack([Tag("A"), Tag("B"), Tag("C")], "row", "s"), Stack([Card([TextContent("Left")], "sunk"), Card([TextContent("Right")], "sunk")], "row", "m"), Stack([Button("Centered", null, "secondary")], "column", "m", "center")], "column", "l")

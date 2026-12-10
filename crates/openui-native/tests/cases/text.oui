@@ -1,0 +1,1 @@
+root = Stack([TextContent("Small text", "small"), TextContent("Default text that is long enough to wrap onto a second line inside the panel width.", "default"), TextContent("Large heavy", "large-heavy"), Separator(), TextContent("Small heavy", "small-heavy")], "column", "m")

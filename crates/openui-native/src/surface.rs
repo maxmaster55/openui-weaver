@@ -1,0 +1,403 @@
+//! A live OpenUI reply: the openui-lang runtime (state store, action plans),
+//! what has focus, the springs, and the pixels.
+
+use std::collections::HashMap;
+
+use openui_lang::library::Library;
+use openui_lang::parser::{IssueCode, ParseResult};
+use openui_lang::runtime::{ActionEvent, Runtime, ToolProvider};
+use openui_lang::value::Value;
+use resvg::usvg;
+use tiny_skia::{Pixmap, Transform};
+use weaver_layout::{AnimatedLayout, Rect};
+use weaver_motion::{Animated, SpringConfig};
+
+use crate::build::{unsupported, Builder, Exact, Numbers, KNOB};
+use crate::node::{Field, Hit, MotionView, Node, Placed, Still};
+use crate::text::fonts;
+
+/// Layout moves: a 300 ms spring with a little bounce, as the overlay's panel.
+fn ui_spring() -> SpringConfig {
+    SpringConfig::from_duration_bounce(0.3, 0.12).expect("constant spring is valid")
+}
+/// Reveals: 300 ms, no overshoot (opacity cannot pass 1).
+fn reveal_spring() -> SpringConfig {
+    SpringConfig::from_duration_bounce(0.3, 0.0).expect("constant spring is valid")
+}
+/// Progress (count-up numbers, chart growth): critically damped, 750 ms.
+fn progress_spring() -> SpringConfig {
+    SpringConfig::from_duration_bounce(0.75, 0.0).expect("constant spring is valid")
+}
+
+/// What has the keyboard. One field at a time.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum Focus {
+    #[default]
+    Idle,
+    Editing { field: Field },
+    Choosing { field: Field },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Char(char),
+    Backspace,
+    Enter,
+    Escape,
+}
+
+/// What [`Focus`] reacts to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Press(Option<Hit>),
+    Key(Key),
+}
+
+impl Focus {
+    pub fn reduce(self, event: &Event) -> Focus {
+        match (self, event) {
+            (_, Event::Press(Some(Hit::Edit(field)))) => Focus::Editing { field: field.clone() },
+            (Focus::Choosing { field: open }, Event::Press(Some(Hit::OpenSelect(field)))) if open == *field => Focus::Idle,
+            (_, Event::Press(Some(Hit::OpenSelect(field)))) => Focus::Choosing { field: field.clone() },
+            (_, Event::Press(_)) => Focus::Idle,
+            (Focus::Editing { field }, Event::Key(Key::Enter)) if field.component == "TextArea" => Focus::Editing { field },
+            (_, Event::Key(Key::Escape | Key::Enter)) => Focus::Idle,
+            (focus, Event::Key(_)) => focus,
+        }
+    }
+}
+
+/// Host tools for `Query`/`Mutation` statements. Without a host, a reply that
+/// calls tools fails loudly at mount.
+pub struct NoTools;
+
+impl ToolProvider for NoTools {
+    fn call(&mut self, tool: &str, _: &Value) -> Option<Value> {
+        panic!("this host has no tools, but the reply called `{tool}`")
+    }
+}
+
+/// A user write, replayed when a streamed update remounts the runtime.
+#[derive(Clone, Debug)]
+enum Edit {
+    Field { form: Option<String>, component: &'static str, name: String, value: Value },
+    State { name: String, value: Value },
+}
+
+struct Motion {
+    layout: AnimatedLayout<String>,
+    reveal: HashMap<String, Animated<f64>>,
+    numbers: HashMap<String, Animated<f64>>,
+}
+
+impl MotionView for Motion {
+    fn rect(&self, key: &str) -> Option<Rect> {
+        self.layout.rect(&key.to_string())
+    }
+    fn reveal(&self, key: &str) -> f64 {
+        self.reveal.get(key).map_or(1.0, Animated::value)
+    }
+}
+
+impl Numbers for Motion {
+    fn shown(&self, key: &str, _target: f64) -> f64 {
+        // A number seen for the first time counts up from zero.
+        self.numbers.get(key).map_or(0.0, Animated::value)
+    }
+}
+
+pub struct Surface {
+    library: &'static Library,
+    runtime: Runtime<'static>,
+    tools: Box<dyn ToolProvider>,
+    width: f64,
+    focus: Focus,
+    tabs: HashMap<String, String>,
+    edits: Vec<Edit>,
+    motion: Option<Motion>,
+    /// Parse issues, drawn as notes under the reply instead of being dropped.
+    issues: Vec<String>,
+    placed: Placed,
+}
+
+/// Unknown components always show; other issues only once the reply is complete,
+/// since a half-streamed statement is legitimately missing arguments.
+fn issues(result: &ParseResult) -> Vec<String> {
+    result
+        .errors
+        .iter()
+        .filter(|i| i.code == IssueCode::UnknownComponent || !result.incomplete)
+        .map(|i| match i.code {
+            IssueCode::UnknownComponent => i.component.clone(),
+            code => format!("{} ({} in {})", i.component, code.as_str(), i.statement_id.as_deref().unwrap_or("reply")),
+        })
+        .collect()
+}
+
+impl Surface {
+    /// `animate: false` draws every frame at rest (golden tests, still renders).
+    pub fn new(library: &'static Library, result: ParseResult, width: f64, tools: Box<dyn ToolProvider>, animate: bool) -> Result<Surface, String> {
+        fonts()?;
+        let mut tools = tools;
+        let issues = issues(&result);
+        let runtime = Runtime::mount(result, library, &[], tools.as_mut());
+        let motion = animate.then(|| Motion {
+            layout: AnimatedLayout::with_spring(ui_spring()),
+            reveal: HashMap::new(),
+            numbers: HashMap::new(),
+        });
+        let mut s = Surface {
+            library,
+            runtime,
+            tools,
+            width,
+            focus: Focus::Idle,
+            tabs: HashMap::new(),
+            edits: Vec::new(),
+            motion,
+            issues,
+            placed: Placed::new(Node::group(weaver_layout::Style::column(), Vec::new()), width),
+        };
+        s.relayout();
+        Ok(s)
+    }
+
+    /// A newer parse of the same reply (streaming): keeps focus, tabs, the user's
+    /// writes and every spring.
+    pub fn update(&mut self, result: ParseResult) {
+        self.issues = issues(&result);
+        self.runtime = Runtime::mount(result, self.library, &[], self.tools.as_mut());
+        for e in self.edits.clone() {
+            self.apply(e);
+        }
+        self.relayout();
+    }
+
+    pub fn resize(&mut self, width: f64) {
+        self.width = width;
+        self.relayout();
+    }
+
+    pub fn runtime(&self) -> &Runtime<'static> {
+        &self.runtime
+    }
+
+    pub fn focus(&self) -> &Focus {
+        &self.focus
+    }
+
+    pub fn height(&self) -> f64 {
+        self.placed.size.height
+    }
+
+    pub fn hits(&self) -> Vec<(Hit, Rect)> {
+        self.placed.hits()
+    }
+
+    /// Spring state of a streamed number (count-ups, chart values), for tests and hosts.
+    pub fn number(&self, key_suffix: &str) -> Option<f64> {
+        let m = self.motion.as_ref()?;
+        m.numbers.iter().find(|(k, _)| k.ends_with(key_suffix)).map(|(_, a)| a.value())
+    }
+
+    fn apply(&mut self, e: Edit) {
+        match e {
+            Edit::Field { form, component, name, value } => {
+                self.runtime.set_field(form.as_deref(), component, &name, value, self.tools.as_mut())
+            }
+            Edit::State { name, value } => self.runtime.set(&name, value, self.tools.as_mut()),
+        }
+    }
+
+    fn write(&mut self, field: &Field, value: Value) {
+        let edit = match &field.binding {
+            Some(target) => Edit::State { name: target.clone(), value },
+            None => Edit::Field { form: field.form.clone(), component: field.component, name: field.name.clone(), value },
+        };
+        self.edits.push(edit.clone());
+        self.apply(edit);
+    }
+
+    fn value(&self, field: &Field) -> Value {
+        match (&field.binding, &field.form) {
+            (Some(target), _) => self.runtime.get(target),
+            (None, Some(form)) => self.runtime.get(form).get(&field.name).and_then(|f| f.get("value")).cloned().unwrap_or(Value::Null),
+            (None, None) => self.runtime.get(&field.name).get("value").cloned().unwrap_or(Value::Null),
+        }
+    }
+
+    fn relayout(&mut self) {
+        let tree = self.runtime.tree();
+        let store = |name: &str| self.runtime.get(name);
+        let tabs = |key: &str| self.tabs.get(key).cloned();
+        let numbers: &dyn Numbers = match &self.motion {
+            Some(m) => m,
+            None => &Exact,
+        };
+        let mut b = Builder { store: &store, focus: &self.focus, tabs: &tabs, numbers, targets: Vec::new() };
+        let mut kids: Vec<Node> = tree.iter().map(|e| b.element(e, "", self.width, None)).collect();
+        kids.extend(self.issues.iter().map(|i| unsupported(i, self.width).keyed(format!("issue:{i}"))));
+        let root = Node::group(weaver_layout::Style::column().width(self.width).gap(crate::theme::SPACE_M), kids);
+        let targets = std::mem::take(&mut b.targets);
+        self.placed = Placed::new(root, self.width);
+        if let Some(m) = &mut self.motion {
+            let keyed = self.placed.keyed();
+            for (k, _) in &keyed {
+                m.reveal.entry(k.clone()).or_insert_with(|| Animated::new(0.0, 1.0, reveal_spring()));
+            }
+            m.layout.set_targets(keyed);
+            for (k, t) in targets {
+                m.numbers.entry(k).or_insert_with(|| Animated::new(0.0, t, progress_spring())).set_target(t);
+            }
+        }
+    }
+
+    /// Steps the springs; true while anything still moves.
+    pub fn advance(&mut self, dt: f64) -> bool {
+        let Some(m) = &mut self.motion else { return false };
+        let mut moving = m.layout.advance(dt);
+        for a in m.reveal.values_mut() {
+            moving |= a.advance(dt);
+        }
+        let mut counting = false;
+        for a in m.numbers.values_mut() {
+            counting |= a.advance(dt);
+        }
+        if counting {
+            self.relayout();
+        }
+        moving || counting
+    }
+
+    /// Jump every spring to rest.
+    pub fn settle(&mut self) {
+        if let Some(m) = &mut self.motion {
+            m.layout.set_reduced_motion(true);
+            m.layout.set_reduced_motion(false);
+            m.reveal.values_mut().for_each(Animated::settle);
+            m.numbers.values_mut().for_each(Animated::settle);
+        }
+        self.relayout();
+    }
+
+    /// A press at `(x, y)` (surface pixels): returns the conversation events it raised.
+    pub fn press(&mut self, x: f64, y: f64) -> Vec<ActionEvent> {
+        let hit = self.placed.hit_at(x, y).map(|(h, r)| (h.clone(), r));
+        self.focus = std::mem::take(&mut self.focus).reduce(&Event::Press(hit.as_ref().map(|(h, _)| h.clone())));
+        let mut events = Vec::new();
+        match hit {
+            Some((Hit::Button { label, action, form }, _)) => {
+                events = self.runtime.trigger(&label, form.as_deref(), &action, self.tools.as_mut());
+            }
+            Some((Hit::Choose { field, value }, _)) => self.write(&field, Value::Str(value)),
+            Some((Hit::Toggle { field, item }, _)) => {
+                let mut map = match self.value(&field) {
+                    Value::Obj(m) => m,
+                    _ => Vec::new(),
+                };
+                match map.iter_mut().find(|(k, _)| *k == item) {
+                    Some((_, v)) => *v = Value::Bool(!v.truthy()),
+                    // Unset items start from defaultChecked, which only the tree knows; the
+                    // builder shows it, so flip what is shown.
+                    None => map.push((item.clone(), Value::Bool(!self.shown_toggle(&field, &item)))),
+                }
+                self.write(&field, Value::Obj(map));
+            }
+            Some((Hit::Slide { field, min, max, step }, r)) => {
+                let frac = ((x - r.x - KNOB / 2.0) / (r.width - KNOB)).clamp(0.0, 1.0);
+                let raw = min + frac * (max - min);
+                let v = if step > 0.0 { (min + ((raw - min) / step).round() * step).min(max) } else { raw };
+                self.write(&field, Value::Arr(vec![Value::Num(v)]));
+            }
+            Some((Hit::Tab { tabs, value }, _)) => {
+                self.tabs.insert(tabs, value);
+            }
+            Some((Hit::Edit(_) | Hit::OpenSelect(_), _)) | None => {}
+        }
+        self.relayout();
+        events
+    }
+
+    fn shown_toggle(&self, field: &Field, item: &str) -> bool {
+        fn find(e: &openui_lang::value::Element, field: &Field, item: &str) -> Option<bool> {
+            let here = e.type_name == field.component && e.prop("name").and_then(Value::as_str) == Some(field.name.as_str());
+            if here {
+                if let Some(Value::Arr(items)) = e.prop("items") {
+                    for i in items {
+                        if let Value::Element(it) = i {
+                            if it.prop("name").and_then(Value::as_str) == Some(item) {
+                                return Some(it.prop("defaultChecked").is_some_and(Value::truthy));
+                            }
+                        }
+                    }
+                }
+            }
+            e.props.iter().find_map(|(_, v)| find_value(v, field, item))
+        }
+        fn find_value(v: &Value, field: &Field, item: &str) -> Option<bool> {
+            match v {
+                Value::Element(e) => find(e, field, item),
+                Value::Arr(vs) => vs.iter().find_map(|v| find_value(v, field, item)),
+                _ => None,
+            }
+        }
+        self.runtime.tree().and_then(|t| find(&t, field, item)).unwrap_or(false)
+    }
+
+    /// A key for the focused field.
+    pub fn key(&mut self, key: Key) {
+        if let Focus::Editing { field } = &self.focus {
+            let field = field.clone();
+            let mut text = match self.value(&field) {
+                Value::Null => String::new(),
+                v => v.to_js_string(),
+            };
+            let changed = match key {
+                Key::Char(c) => {
+                    text.push(c);
+                    true
+                }
+                Key::Enter if field.component == "TextArea" => {
+                    text.push('\n');
+                    true
+                }
+                Key::Backspace => text.pop().is_some(),
+                Key::Enter | Key::Escape => false,
+            };
+            if changed {
+                self.write(&field, Value::Str(text));
+            }
+        }
+        self.focus = std::mem::take(&mut self.focus).reduce(&Event::Key(key));
+        self.relayout();
+    }
+
+    /// The current frame, `background` filling it when given.
+    pub fn frame(&self, background: Option<&str>) -> Result<Pixmap, String> {
+        let (w, h) = (self.width.ceil() as u32, self.height().ceil().max(1.0) as u32);
+        let mut pm = Pixmap::new(w.max(1), h).ok_or("surface has no area")?;
+        if let Some(bg) = background {
+            pm.fill(parse_hex(bg)?);
+        }
+        let motion: &dyn MotionView = match &self.motion {
+            Some(m) => m,
+            None => &Still,
+        };
+        paint_svg(&self.placed.svg(motion), &mut pm, 0.0, 0.0)?;
+        Ok(pm)
+    }
+}
+
+fn parse_hex(hex: &str) -> Result<tiny_skia::Color, String> {
+    let h = hex.trim_start_matches('#');
+    let c = |i: usize| u8::from_str_radix(h.get(i..i + 2).ok_or(format!("bad colour {hex}"))?, 16).map_err(|e| format!("bad colour {hex}: {e}"));
+    Ok(tiny_skia::Color::from_rgba8(c(0)?, c(2)?, c(4)?, 255))
+}
+
+/// Rasterise `svg` into `target` at `(x, y)` with Inter loaded.
+pub fn paint_svg(svg: &str, target: &mut Pixmap, x: f32, y: f32) -> Result<(), String> {
+    let resolvers = usvg::Resolvers { font: fonts()?.resolver(), ..usvg::Resolvers::default() };
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers).map_err(|e| format!("openui-native produced invalid SVG: {e}"))?;
+    resvg::render(&tree, Transform::from_translate(x, y), &mut target.as_mut());
+    Ok(())
+}
