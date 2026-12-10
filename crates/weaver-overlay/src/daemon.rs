@@ -14,9 +14,8 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
-use crate::anchors::Rect;
 use crate::backend::{self, Backend, Input, Trigger};
-use crate::machine::{reduce, Effect, Event, Key, Keyboard, State, Turn};
+use crate::machine::{reduce, Effect, Event, Key, State, Turn};
 use crate::model::{self, ModelConfig};
 use crate::source::UiSource;
 use crate::view::{Card, Press, View};
@@ -121,7 +120,6 @@ pub struct Daemon {
     view: View,
     state: State,
     visible: bool,
-    keyboard: Keyboard,
     source: Option<UiSource>,
     request: Option<Request2>,
     generation: u64,
@@ -132,14 +130,15 @@ pub struct Daemon {
     listener: UnixListener,
     socket: PathBuf,
     opts: DaemonOptions,
-    last_bounds: Option<Rect>,
     dirty: bool,
     quit: bool,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket);
+        if let Err(e) = std::fs::remove_file(&self.socket) {
+            eprintln!("weaver-overlay: removing {}: {e}", self.socket.display());
+        }
     }
 }
 
@@ -152,7 +151,12 @@ impl Daemon {
             ));
         }
         // A socket file nobody answers on is left over from a crash.
-        let _ = std::fs::remove_file(&opts.socket);
+        match std::fs::remove_file(&opts.socket) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("cannot remove the stale socket {}: {e}", opts.socket.display()))
+            }
+            _ => {}
+        }
         let listener = UnixListener::bind(&opts.socket)
             .map_err(|e| format!("cannot listen on {}: {e}", opts.socket.display()))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -170,7 +174,6 @@ impl Daemon {
             backend,
             state: State::Idle,
             visible: false,
-            keyboard: Keyboard::OnDemand,
             source: None,
             request: None,
             generation: 0,
@@ -181,7 +184,6 @@ impl Daemon {
             listener,
             socket: opts.socket.clone(),
             opts,
-            last_bounds: None,
             dirty: false,
             quit: false,
         })
@@ -265,7 +267,9 @@ impl Daemon {
                 }
                 Err(e) => format!("error: {e}"),
             };
-            let _ = writeln!(&stream, "{answer}");
+            if let Err(e) = writeln!(&stream, "{answer}") {
+                eprintln!("weaver-overlay: answering a client: {e}");
+            }
         }
     }
 
@@ -342,11 +346,8 @@ impl Daemon {
             return;
         }
         if let Some(source) = self.source.as_mut() {
-            if let Some(reply) = source.push(t) {
-                if let Err(e) = self.view.show_reply(&reply, false) {
-                    eprintln!("weaver-overlay: partial reply not drawable yet: {e}");
-                }
-            }
+            source.push(t);
+            self.dirty = true;
         }
     }
 
@@ -357,7 +358,7 @@ impl Daemon {
                 if self.visible {
                     self.backend.hide()?;
                     self.visible = false;
-                    self.last_bounds = None;
+                    self.view.forget_frame();
                 }
                 Ok(None)
             }
@@ -382,7 +383,6 @@ impl Daemon {
             Effect::ShowOverlay(keyboard) => {
                 self.backend.show(keyboard)?;
                 self.visible = true;
-                self.keyboard = keyboard;
                 self.dirty = true;
                 Ok(None)
             }
@@ -491,7 +491,7 @@ impl Daemon {
                 Some(source) => source
                     .finish()
                     .map_err(|e| format!("the model's reply is not valid OpenUI Lang: {e}"))
-                    .and_then(|reply| self.view.show_reply(&reply, true)),
+                    .and_then(|reply| self.view.show_reply(reply, true)),
                 None => Ok(()),
             },
             State::Error { message } => {
@@ -508,6 +508,12 @@ impl Daemon {
         if !self.visible || !self.dirty {
             return Ok(());
         }
+        // Tokens arrive faster than frames: parse what came in since the last frame once.
+        if let Some(reply) = self.source.as_mut().and_then(UiSource::take) {
+            if let Err(e) = self.view.show_reply(reply, false) {
+                eprintln!("weaver-overlay: partial reply not drawable yet: {e}");
+            }
+        }
         let moving = self.view.advance(dt);
         if matches!(self.state, State::Dismissing) && self.view.faded_out() {
             self.present()?;
@@ -519,20 +525,12 @@ impl Daemon {
     }
 
     fn present(&mut self) -> Result<(), String> {
-        let frame = self.view.frame()?;
-        let now = self.view.bounds();
-        let damage = match (self.last_bounds, now) {
-            (Some(a), Some(b)) => a.union(&b),
-            (a, b) => a.or(b).unwrap_or(Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 1.0,
-                h: 1.0,
-            }),
-        };
-        self.last_bounds = now;
-        self.backend
-            .present(&frame, damage, &self.view.input_rects())
+        let input = self.view.input_rects();
+        let (frame, damage) = self.view.frame()?;
+        match damage {
+            Some(damage) => self.backend.present(frame, damage, &input),
+            None => Ok(()),
+        }
     }
 }
 
