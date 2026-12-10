@@ -9,8 +9,7 @@ pub enum CallKind {
 }
 
 const FUNCTIONS: [&str; 14] = [
-    "Count", "First", "Last", "Sum", "Avg", "Min", "Max", "Sort", "Filter", "Round", "Abs",
-    "Floor", "Ceil", "Each",
+    "Count", "First", "Last", "Sum", "Avg", "Min", "Max", "Sort", "Filter", "Round", "Abs", "Floor", "Ceil", "Each",
 ];
 
 const STEPS: [&str; 6] = ["Run", "ToAssistant", "OpenUrl", "Set", "Reset", "Action"];
@@ -26,33 +25,9 @@ pub fn builtin_kind(name: &str) -> Option<CallKind> {
     }
 }
 
-pub fn is_builtin(name: &str) -> bool {
-    builtin_kind(name).is_some()
-}
-
 /// `Query` and `Mutation` are statement-level calls, neither components nor builtins.
 pub fn is_reserved(name: &str) -> bool {
     name == "Query" || name == "Mutation"
-}
-
-/// Parameter names of the eager built-in functions, in positional order.
-pub fn function_params(name: &str) -> &'static [&'static str] {
-    match name {
-        "Count" | "First" | "Last" => &["array"],
-        "Sum" | "Avg" | "Min" | "Max" => &["numbers"],
-        "Sort" => &["array", "field", "direction"],
-        "Filter" => &["array", "field", "operator", "value"],
-        "Round" => &["number", "decimals"],
-        "Abs" | "Floor" | "Ceil" => &["number"],
-        "Each" => &["array", "varName", "template"],
-        "Run" => &["ref"],
-        "ToAssistant" => &["message", "context"],
-        "OpenUrl" => &["url"],
-        "Set" => &["variable", "value"],
-        "Reset" => &["variable"],
-        "Action" => &["steps"],
-        other => panic!("function_params: {other} is not a builtin"),
-    }
 }
 
 /// `obj.a.b` path lookup used by Sort and Filter.
@@ -94,14 +69,12 @@ fn fold(c: char) -> (char, u8) {
 
 /// `String.prototype.localeCompare` order (ICU root collation levels, Latin subset):
 /// base letters first, then accents, then lowercase before uppercase.
-pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
-    let primary = |s: &str| s.chars().map(|c| fold(c).0).collect::<Vec<_>>();
-    let secondary = |s: &str| s.chars().map(|c| fold(c).1).collect::<Vec<_>>();
-    let tertiary = |s: &str| s.chars().map(|c| c.is_uppercase()).collect::<Vec<_>>();
-    primary(a)
-        .cmp(&primary(b))
-        .then_with(|| secondary(a).cmp(&secondary(b)))
-        .then_with(|| tertiary(a).cmp(&tertiary(b)))
+pub(crate) fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    a.chars()
+        .map(|c| fold(c).0)
+        .cmp(b.chars().map(|c| fold(c).0))
+        .then_with(|| a.chars().map(|c| fold(c).1).cmp(b.chars().map(|c| fold(c).1)))
+        .then_with(|| a.chars().map(char::is_uppercase).cmp(b.chars().map(char::is_uppercase)))
         .then_with(|| a.cmp(b))
 }
 
@@ -127,15 +100,13 @@ fn js_round(n: f64) -> f64 {
 
 fn numbers(args: &[Value]) -> Option<Vec<f64>> {
     match args.first() {
-        Some(Value::Arr(items)) if !items.is_empty() => {
-            Some(items.iter().map(Value::to_number).collect())
-        }
+        Some(Value::Arr(items)) if !items.is_empty() => Some(items.iter().map(Value::to_number).collect()),
         _ => None,
     }
 }
 
 /// Runs an eager built-in function on evaluated positional args.
-pub fn call_function(name: &str, args: &[Value]) -> Value {
+pub(crate) fn call_function<'a>(name: &str, args: &'a [Value]) -> Value {
     let arg = |i: usize| args.get(i).unwrap_or(&Value::Null);
     let array = || match arg(0) {
         Value::Arr(items) => Some(items),
@@ -155,20 +126,19 @@ pub fn call_function(name: &str, args: &[Value]) -> Value {
             };
             let field = text_arg(arg(1), "");
             let desc = text_arg(arg(2), "asc") == "desc";
-            let pick = |v: &Value| -> Value {
+            let pick = |v: &'a Value| -> &'a Value {
                 if field.is_empty() {
-                    v.clone()
+                    v
                 } else {
-                    resolve_field(v, &field).cloned().unwrap_or(Value::Null)
+                    resolve_field(v, &field).unwrap_or(&Value::Null)
                 }
             };
-            let mut out = items.clone();
-            out.sort_by(|a, b| {
-                let (av, bv) = (pick(a), pick(b));
-                let ord = if is_numeric(&av) && is_numeric(&bv) {
+            let mut keyed: Vec<(&Value, &Value)> = items.iter().map(|v| (pick(v), v)).collect();
+            keyed.sort_by(|(av, _), (bv, _)| {
+                let ord = if is_numeric(av) && is_numeric(bv) {
                     av.to_number().total_cmp(&bv.to_number())
                 } else {
-                    locale_compare(&nullish_text(&av), &nullish_text(&bv))
+                    locale_compare(&nullish_text(av), &nullish_text(bv))
                 };
                 if desc {
                     ord.reverse()
@@ -176,31 +146,25 @@ pub fn call_function(name: &str, args: &[Value]) -> Value {
                     ord
                 }
             });
-            Value::Arr(out)
+            Value::Arr(keyed.into_iter().map(|(_, v)| v.clone()).collect())
         }
         "Filter" => {
             let Some(items) = array() else {
                 return Value::Arr(Vec::new());
             };
             let field = text_arg(arg(1), "");
-            let op = text_arg(arg(2), "==");
+            // The parser reports a literal unknown operator; a computed one keeps nothing.
+            let Some(op) = FilterOp::parse(&text_arg(arg(2), "==")) else {
+                return Value::Arr(Vec::new());
+            };
             let value = arg(3);
             let keep = |item: &Value| {
                 let v = if field.is_empty() {
-                    item.clone()
+                    item
                 } else {
-                    resolve_field(item, &field).cloned().unwrap_or(Value::Null)
+                    resolve_field(item, &field).unwrap_or(&Value::Null)
                 };
-                match op.as_str() {
-                    "==" => v.loose_eq(value),
-                    "!=" => !v.loose_eq(value),
-                    ">" => v.to_number() > value.to_number(),
-                    "<" => v.to_number() < value.to_number(),
-                    ">=" => v.to_number() >= value.to_number(),
-                    "<=" => v.to_number() <= value.to_number(),
-                    "contains" => nullish_text(&v).contains(&nullish_text(value)),
-                    _ => false,
-                }
+                op.test(v, value)
             };
             Value::Arr(items.iter().filter(|i| keep(i)).cloned().collect())
         }
@@ -213,6 +177,45 @@ pub fn call_function(name: &str, args: &[Value]) -> Value {
         "Floor" => elementwise(arg(0), &f64::floor),
         "Ceil" => elementwise(arg(0), &f64::ceil),
         other => panic!("call_function: {other} is not an eager builtin function"),
+    }
+}
+
+/// A `Filter` comparison operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterOp {
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Ge,
+    Le,
+    Contains,
+}
+
+impl FilterOp {
+    pub(crate) fn parse(op: &str) -> Option<FilterOp> {
+        Some(match op {
+            "==" => FilterOp::Eq,
+            "!=" => FilterOp::Ne,
+            ">" => FilterOp::Gt,
+            "<" => FilterOp::Lt,
+            ">=" => FilterOp::Ge,
+            "<=" => FilterOp::Le,
+            "contains" => FilterOp::Contains,
+            _ => return None,
+        })
+    }
+
+    fn test(self, v: &Value, value: &Value) -> bool {
+        match self {
+            FilterOp::Eq => v.loose_eq(value),
+            FilterOp::Ne => !v.loose_eq(value),
+            FilterOp::Gt => v.to_number() > value.to_number(),
+            FilterOp::Lt => v.to_number() < value.to_number(),
+            FilterOp::Ge => v.to_number() >= value.to_number(),
+            FilterOp::Le => v.to_number() <= value.to_number(),
+            FilterOp::Contains => nullish_text(v).contains(&nullish_text(value)),
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 //! runtime (state, queries, functions, actions) stay as [`Value::Deferred`] expressions.
 
 use crate::ast::{CallSyntax, Expr, UnOp};
-use crate::builtins::{builtin_kind, is_reserved, CallKind};
+use crate::builtins::{builtin_kind, is_reserved, CallKind, FilterOp};
 use crate::eval::state_default;
 use crate::expr::parse_expression;
 use crate::lexer::tokenize_spanned;
@@ -11,7 +11,9 @@ use crate::library::{Checked, Checker, Library, Param, Signature, ViolationCode}
 use crate::preprocess::preprocess;
 use crate::statements::{auto_close, split, Lhs};
 use crate::value::{Element, RefKind, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueCode {
@@ -116,10 +118,10 @@ enum Kind {
 }
 
 #[derive(Clone)]
-struct Statement {
-    id: String,
+pub(crate) struct Statement {
+    pub(crate) id: String,
     kind: Kind,
-    expr: Expr,
+    pub(crate) expr: Expr,
 }
 
 fn reserved_call(expr: &Expr) -> Option<RefKind> {
@@ -150,12 +152,35 @@ pub fn parse(input: &str, library: &Library) -> ParseResult {
         };
     }
     let (closed, incomplete) = auto_close(&cleaned);
-    assemble(statements(&closed).into_iter().map(|(_, s)| s), incomplete, library)
+    let parsed: Vec<Statement> = statements(&closed).into_iter().map(|(_, s)| s).collect();
+    let count = parsed.len();
+    let mut stmts: Vec<Statement> = Vec::with_capacity(count);
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(count);
+    for stmt in parsed {
+        redefine(&mut stmts, &mut index, stmt);
+    }
+    build(&stmts, library, incomplete, count, None)
 }
 
-/// The statements of `text`, each with the byte offset where it starts.
-fn statements(text: &str) -> Vec<(usize, Statement)> {
-    split(&tokenize_spanned(text))
+/// Appends `stmt`, or replaces an earlier statement with the same id in place: a redefinition
+/// keeps the first definition's position. Returns whether it replaced one.
+fn redefine(stmts: &mut Vec<Statement>, index: &mut HashMap<String, usize>, stmt: Statement) -> bool {
+    match index.get(&stmt.id) {
+        Some(&i) => {
+            stmts[i] = stmt;
+            true
+        }
+        None => {
+            index.insert(stmt.id.clone(), stmts.len());
+            stmts.push(stmt);
+            false
+        }
+    }
+}
+
+/// The statements of `text`, each with its source span (name to closing newline).
+pub(crate) fn statements(text: &str) -> Vec<(Range<usize>, Statement)> {
+    split(tokenize_spanned(text))
         .into_iter()
         .map(|r| {
             let expr = parse_expression(&r.tokens);
@@ -164,39 +189,27 @@ fn statements(text: &str) -> Vec<(usize, Statement)> {
                 id: r.id,
                 expr,
             };
-            (r.start, stmt)
+            (r.span, stmt)
         })
         .collect()
 }
 
-fn assemble(parsed: impl IntoIterator<Item = Statement>, incomplete: bool, library: &Library) -> ParseResult {
-    let mut stmts: Vec<Statement> = Vec::new();
-    let mut count = 0;
-    for stmt in parsed {
-        count += 1;
-        // A redefinition replaces the earlier statement but keeps its position.
-        match stmts.iter_mut().find(|s| s.id == stmt.id) {
-            Some(slot) => *slot = stmt,
-            None => stmts.push(stmt),
-        }
-    }
-    if stmts.is_empty() {
-        return ParseResult {
-            incomplete,
-            ..ParseResult::default()
-        };
-    }
-    build(&stmts, library, incomplete, count)
-}
-
-/// Incremental parsing: statements behind a watermark are parsed once and reused, so each
-/// chunk only re-lexes the statements still being written.
+/// Incremental parsing: statements behind a watermark are lexed and parsed once, and their
+/// materialized values are reused, so each chunk re-parses only the statements still being
+/// written. Preprocessing still reads the whole buffer, because a closing fence can change how
+/// earlier text is read.
 pub struct StreamParser<'a> {
     library: &'a Library,
     buffer: String,
-    /// Preprocessed text up to the watermark, and the statements it holds.
+    /// Preprocessed text up to the watermark.
     settled: String,
+    /// Statements behind the watermark, redefinitions applied in place.
     settled_stmts: Vec<Statement>,
+    settled_index: HashMap<String, usize>,
+    /// Statements behind the watermark counting redefinitions (`statement_count`).
+    settled_count: usize,
+    /// Materialized settled statements, one cache per `partial` mode since that changes checks.
+    caches: [Cache; 2],
 }
 
 /// Statements kept above the watermark: the last may still grow, and the one before it is only
@@ -210,6 +223,9 @@ impl<'a> StreamParser<'a> {
             buffer: String::new(),
             settled: String::new(),
             settled_stmts: Vec::new(),
+            settled_index: HashMap::new(),
+            settled_count: 0,
+            caches: Default::default(),
         }
     }
 
@@ -237,17 +253,48 @@ impl<'a> StreamParser<'a> {
         if !cleaned.starts_with(&self.settled) {
             self.settled.clear();
             self.settled_stmts.clear();
+            self.settled_index.clear();
+            self.settled_count = 0;
+            self.caches = Default::default();
         }
         let tail = &cleaned[self.settled.len()..];
         let (closed, incomplete) = auto_close(tail);
         let mut fresh = statements(&closed);
         if fresh.len() > OPEN_STATEMENTS {
             let keep = fresh.len() - OPEN_STATEMENTS;
-            self.settled.push_str(&tail[..fresh[keep].0]);
-            self.settled_stmts.extend(fresh.drain(..keep).map(|(_, s)| s));
+            self.settled.push_str(&tail[..fresh[keep].0.start]);
+            for (_, stmt) in fresh.drain(..keep) {
+                self.settled_count += 1;
+                if redefine(&mut self.settled_stmts, &mut self.settled_index, stmt) {
+                    // Cached statements may depend on the one just replaced.
+                    self.caches = Default::default();
+                }
+            }
         }
-        let all = self.settled_stmts.iter().cloned().chain(fresh.into_iter().map(|(_, s)| s));
-        let mut result = assemble(all, incomplete, self.library);
+        let count = self.settled_count + fresh.len();
+        let stable = self.settled_stmts.len();
+        let shadows = fresh
+            .iter()
+            .enumerate()
+            .any(|(i, (_, s))| self.settled_index.contains_key(&s.id) || fresh[..i].iter().any(|(_, f)| f.id == s.id));
+        let mut result = if shadows {
+            // An open statement redefines a settled one: build from a copy, without the cache.
+            let mut stmts = self.settled_stmts.clone();
+            let mut index = self.settled_index.clone();
+            for (_, stmt) in fresh {
+                redefine(&mut stmts, &mut index, stmt);
+            }
+            build(&stmts, self.library, incomplete, count, None)
+        } else {
+            self.settled_stmts.extend(fresh.into_iter().map(|(_, s)| s));
+            let cache = StreamCache {
+                entries: &mut self.caches[usize::from(incomplete)],
+                stable,
+            };
+            let result = build(&self.settled_stmts, self.library, incomplete, count, Some(cache));
+            self.settled_stmts.truncate(stable);
+            result
+        };
         result.incomplete |= !complete;
         result
     }
@@ -259,9 +306,13 @@ fn is_component_call(expr: &Expr, library: &Library) -> bool {
 }
 
 /// `root` when defined; otherwise the first statement calling the library's root component.
-fn pick_entry<'s>(stmts: &'s [Statement], library: &Library) -> Option<(&'s Statement, bool)> {
-    if let Some(s) = stmts.iter().find(|s| s.id == "root") {
-        return Some((s, false));
+fn pick_entry<'s>(
+    stmts: &'s [Statement],
+    index: &HashMap<&str, usize>,
+    library: &Library,
+) -> Option<(&'s Statement, bool)> {
+    if let Some(&i) = index.get("root") {
+        return Some((&stmts[i], false));
     }
     stmts
         .iter()
@@ -273,23 +324,35 @@ fn pick_entry<'s>(stmts: &'s [Statement], library: &Library) -> Option<(&'s Stat
         .map(|s| (s, true))
 }
 
-fn build(stmts: &[Statement], library: &Library, incomplete: bool, count: usize) -> ParseResult {
-    let entry = pick_entry(stmts, library);
+fn build(
+    stmts: &[Statement],
+    library: &Library,
+    incomplete: bool,
+    count: usize,
+    cache: Option<StreamCache>,
+) -> ParseResult {
+    if stmts.is_empty() {
+        return ParseResult {
+            incomplete,
+            ..ParseResult::default()
+        };
+    }
+    let index: HashMap<&str, usize> = stmts.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+    let entry = pick_entry(stmts, &index, library);
     let mut m = Materializer {
         library,
         stmts,
-        visited: Vec::new(),
+        index,
+        visited: HashSet::new(),
         unresolved: Vec::new(),
         errors: Vec::new(),
         partial: incomplete,
         current: entry.map(|(s, _)| s.id.clone()),
-        unreached: stmts
-            .iter()
-            .filter(|s| s.kind == Kind::Value && Some(&s.id) != entry.map(|(e, _)| &e.id))
-            .map(|s| s.id.clone())
-            .collect(),
+        reached: HashSet::new(),
         memo_value: HashMap::new(),
         memo_expr: HashMap::new(),
+        cache,
+        frames: Vec::new(),
     };
     let mut root = None;
     let mut root_expression = None;
@@ -334,9 +397,10 @@ fn build(stmts: &[Statement], library: &Library, incomplete: bool, count: usize)
     }
 
     // The store declares every `$name` a program reads, even without a declaration.
+    let mut declared: HashSet<String> = state.iter().map(|(k, _)| k.clone()).collect();
     for s in stmts {
         for name in s.expr.state_refs() {
-            if !state.iter().any(|(k, _)| *k == name) {
+            if declared.insert(name.clone()) {
                 state.push((name, Value::Null));
             }
         }
@@ -347,7 +411,7 @@ fn build(stmts: &[Statement], library: &Library, incomplete: bool, count: usize)
     let no_root = match entry {
         None => true,
         Some((e, fallback)) => {
-            fallback || (root.is_none() && root_expression.is_none() && !resolves_to_component(&e.expr, stmts, library))
+            fallback || (root.is_none() && root_expression.is_none() && !resolves_to_component(&e.expr, &m, library))
         }
     };
     if no_root {
@@ -358,7 +422,14 @@ fn build(stmts: &[Statement], library: &Library, incomplete: bool, count: usize)
         root_expression,
         incomplete,
         unresolved: m.unresolved,
-        orphaned: if entry.is_some() { m.unreached } else { Vec::new() },
+        orphaned: match entry {
+            Some((e, _)) => stmts
+                .iter()
+                .filter(|s| s.kind == Kind::Value && s.id != e.id && !m.reached.contains(s.id.as_str()))
+                .map(|s| s.id.clone())
+                .collect(),
+            None => Vec::new(),
+        },
         statement_count: count,
         errors: m.errors,
         state,
@@ -373,14 +444,13 @@ fn contains_component(expr: &Expr, library: &Library) -> bool {
     found
 }
 
-fn resolves_to_component<'s>(mut expr: &'s Expr, stmts: &'s [Statement], library: &Library) -> bool {
-    let mut seen: Vec<&str> = Vec::new();
+fn resolves_to_component<'a>(mut expr: &'a Expr, m: &Materializer<'a>, library: &Library) -> bool {
+    let mut seen: HashSet<&'a str> = HashSet::new();
     while let Expr::Ref(n) = expr {
-        if seen.contains(&n.as_str()) {
+        if !seen.insert(n) {
             return false;
         }
-        seen.push(n);
-        match stmts.iter().find(|s| s.id == *n) {
+        match m.statement(n) {
             Some(s) => expr = &s.expr,
             None => return false,
         }
@@ -428,41 +498,145 @@ enum Target<'s> {
     Found(&'s Expr),
 }
 
+/// Which product of a statement a reference asks for.
+#[derive(Debug, Clone, Copy)]
+enum Want {
+    /// A prop value ([`Materializer::value`]).
+    Value,
+    /// An expression with references inlined ([`Materializer::expr`]).
+    Expr,
+}
+
+/// What materializing one statement did, in order, so a later build can replay it exactly.
+#[derive(Clone)]
+enum Event {
+    Issue(Issue),
+    Reach { name: String, want: Want },
+}
+
+struct Entry<T> {
+    out: Rc<T>,
+    events: Vec<Event>,
+}
+
+/// Settled statements a [`StreamParser`] already materialized. An entry is kept only when every
+/// statement it reached is settled and none was unresolved, so it holds for every later chunk
+/// until a settled statement is redefined.
+#[derive(Default)]
+struct Cache {
+    values: HashMap<String, Entry<Value>>,
+    exprs: HashMap<String, Entry<Expr>>,
+}
+
+struct StreamCache<'c> {
+    entries: &'c mut Cache,
+    /// Statements at indexes below this are settled.
+    stable: usize,
+}
+
+/// The statement being materialized: its events, and whether everything it reached is settled.
+struct Frame {
+    events: Vec<Event>,
+    stable: bool,
+}
+
+/// A statement product that is memoized per build and cached across stream chunks.
+trait Product: Clone {
+    fn memo<'m>(m: &'m mut Materializer) -> &'m mut HashMap<String, (Rc<Self>, bool)>;
+    fn cached(cache: &Cache) -> &HashMap<String, Entry<Self>>;
+    fn cached_mut(cache: &mut Cache) -> &mut HashMap<String, Entry<Self>>;
+}
+
+impl Product for Value {
+    fn memo<'m>(m: &'m mut Materializer) -> &'m mut HashMap<String, (Rc<Self>, bool)> {
+        &mut m.memo_value
+    }
+    fn cached(cache: &Cache) -> &HashMap<String, Entry<Self>> {
+        &cache.values
+    }
+    fn cached_mut(cache: &mut Cache) -> &mut HashMap<String, Entry<Self>> {
+        &mut cache.values
+    }
+}
+
+impl Product for Expr {
+    fn memo<'m>(m: &'m mut Materializer) -> &'m mut HashMap<String, (Rc<Self>, bool)> {
+        &mut m.memo_expr
+    }
+    fn cached(cache: &Cache) -> &HashMap<String, Entry<Self>> {
+        &cache.exprs
+    }
+    fn cached_mut(cache: &mut Cache) -> &mut HashMap<String, Entry<Self>> {
+        &mut cache.exprs
+    }
+}
+
 struct Materializer<'a> {
     library: &'a Library,
     stmts: &'a [Statement],
+    index: HashMap<&'a str, usize>,
     /// Statements being resolved: meeting one again is a cycle.
-    visited: Vec<String>,
+    visited: HashSet<String>,
     unresolved: Vec<String>,
     errors: Vec<Issue>,
     partial: bool,
     current: Option<String>,
-    unreached: Vec<String>,
-    memo_value: HashMap<String, Value>,
-    memo_expr: HashMap<String, Expr>,
+    reached: HashSet<&'a str>,
+    /// Per build: each product and whether it may enter the stream cache.
+    memo_value: HashMap<String, (Rc<Value>, bool)>,
+    memo_expr: HashMap<String, (Rc<Expr>, bool)>,
+    cache: Option<StreamCache<'a>>,
+    /// Statements being materialized while a stream cache records them.
+    frames: Vec<Frame>,
 }
 
 impl<'a> Materializer<'a> {
     fn issue(&mut self, code: IssueCode, component: &str, path: &str) {
-        self.errors.push(Issue {
+        let issue = Issue {
             source: Source::Parser,
             code,
             statement_id: self.current.clone(),
             component: component.to_string(),
             path: path.to_string(),
-        });
+        };
+        if let Some(frame) = self.frames.last_mut() {
+            frame.events.push(Event::Issue(issue.clone()));
+        }
+        self.errors.push(issue);
     }
 
     fn is_runtime(&self, name: &str) -> bool {
         builtin_kind(name).is_some() || is_reserved(name) || self.library.call(name).is_some()
     }
 
-    fn target(&mut self, name: &str) -> Target<'a> {
+    fn statement(&self, name: &str) -> Option<&'a Statement> {
         let stmts = self.stmts;
-        let found = stmts.iter().find(|s| s.id == name);
-        match found {
-            Some(s) if !self.visited.iter().any(|v| v == name) => {
-                self.unreached.retain(|u| u != name);
+        self.index.get(name).map(|&i| &stmts[i])
+    }
+
+    fn is_stable(&self, name: &str) -> bool {
+        self.cache.as_ref().is_some_and(|c| self.index[name] < c.stable)
+    }
+
+    fn unstable(&mut self) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.stable = false;
+        }
+    }
+
+    fn target(&mut self, name: &str, want: Want) -> Target<'a> {
+        match self.statement(name) {
+            Some(s) if !self.visited.contains(name) => {
+                self.reached.insert(&s.id);
+                if !self.is_stable(name) {
+                    self.unstable();
+                }
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.events.push(Event::Reach {
+                        name: name.to_string(),
+                        want,
+                    });
+                }
                 match reserved_call(&s.expr) {
                     Some(kind) => Target::Runtime(kind),
                     None => Target::Found(&s.expr),
@@ -477,30 +651,91 @@ impl<'a> Materializer<'a> {
 
     /// Runs `f` inside statement `name`, memoizing the result unless it met unresolved names
     /// (those depend on the path that reached the statement).
-    fn within<T: Clone>(&mut self, name: &str, memo: fn(&mut Self) -> &mut HashMap<String, T>, f: impl FnOnce(&mut Self) -> T) -> T {
-        if let Some(hit) = memo(self).get(name) {
-            return hit.clone();
+    fn within<T: Product>(&mut self, name: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        if let Some((hit, stable)) = T::memo(self).get(name) {
+            let (hit, stable) = (T::clone(hit), *stable);
+            if !stable {
+                self.unstable();
+            }
+            return hit;
         }
-        self.visited.push(name.to_string());
+        if let Some(cache) = self.cache.take() {
+            let hit = T::cached(cache.entries)
+                .contains_key(name)
+                .then(|| self.replay::<T>(cache.entries, name));
+            self.cache = Some(cache);
+            if let Some(out) = hit {
+                return out;
+            }
+            self.frames.push(Frame {
+                events: Vec::new(),
+                stable: self.is_stable(name),
+            });
+        }
+        self.visited.insert(name.to_string());
         let outer = self.current.replace(name.to_string());
         let before = self.unresolved.len();
         let out = f(self);
-        if self.unresolved.len() == before {
-            memo(self).insert(name.to_string(), out.clone());
-        }
         self.current = outer;
-        self.visited.pop();
-        out
+        self.visited.remove(name);
+        let frame = self.frames.pop();
+        let stable = frame.as_ref().is_some_and(|f| f.stable);
+        if !stable {
+            self.unstable();
+        }
+        if self.unresolved.len() != before {
+            return out;
+        }
+        let out = Rc::new(out);
+        T::memo(self).insert(name.to_string(), (Rc::clone(&out), stable));
+        if let (Some(cache), Some(frame), true) = (&mut self.cache, frame, stable) {
+            let entry = Entry {
+                out: Rc::clone(&out),
+                events: frame.events,
+            };
+            T::cached_mut(cache.entries).insert(name.to_string(), entry);
+        }
+        Rc::unwrap_or_clone(out)
+    }
+
+    /// Re-emits what materializing cached statement `name` did and returns its product.
+    fn replay<T: Product>(&mut self, cache: &Cache, name: &str) -> T {
+        if let Some((hit, _)) = T::memo(self).get(name) {
+            return T::clone(hit);
+        }
+        let entry = T::cached(cache)
+            .get(name)
+            .unwrap_or_else(|| panic!("cached statement `{name}` missing"));
+        for event in &entry.events {
+            match event {
+                Event::Issue(issue) => self.errors.push(issue.clone()),
+                Event::Reach { name, want } => {
+                    let s = self
+                        .statement(name)
+                        .unwrap_or_else(|| panic!("cached reference `{name}` missing"));
+                    self.reached.insert(&s.id);
+                    if reserved_call(&s.expr).is_some() {
+                        continue;
+                    }
+                    match want {
+                        Want::Value => drop(self.replay::<Value>(cache, name)),
+                        Want::Expr => drop(self.replay::<Expr>(cache, name)),
+                    }
+                }
+            }
+        }
+        T::memo(self).insert(name.to_string(), (Rc::clone(&entry.out), true));
+        T::clone(&entry.out)
     }
 
     fn resolve_value(&mut self, name: &str) -> Value {
-        match self.target(name) {
+        match self.target(name, Want::Value) {
             Target::Unresolved => Value::Null,
             Target::Runtime(kind) => Value::Deferred(Box::new(Expr::RuntimeRef {
                 name: name.to_string(),
                 kind,
             })),
-            Target::Found(expr) => self.within(name, |m| &mut m.memo_value, |m| match m.value(expr) {
+            Target::Found(expr) => self.within(name, |m| match m.value(expr) {
                 Value::Element(mut el) => {
                     el.statement_id = Some(name.to_string());
                     Value::Element(el)
@@ -511,13 +746,13 @@ impl<'a> Materializer<'a> {
     }
 
     fn resolve_expr(&mut self, name: &str) -> Expr {
-        match self.target(name) {
+        match self.target(name, Want::Expr) {
             Target::Unresolved => Expr::Placeholder(name.to_string()),
             Target::Runtime(kind) => Expr::RuntimeRef {
                 name: name.to_string(),
                 kind,
             },
-            Target::Found(expr) => self.within(name, |m| &mut m.memo_expr, |m| m.expr(expr, &[])),
+            Target::Found(expr) => self.within(name, |m| m.expr(expr, &[])),
         }
     }
 
@@ -613,7 +848,11 @@ impl<'a> Materializer<'a> {
                 (Some(slot), Some(d)) => slot.1 = d.clone(),
                 (None, Some(d)) => props.push((param.name.clone(), d.clone())),
                 (slot, None) => {
-                    let code = if slot.is_some() { IssueCode::NullRequired } else { IssueCode::MissingRequired };
+                    let code = if slot.is_some() {
+                        IssueCode::NullRequired
+                    } else {
+                        IssueCode::MissingRequired
+                    };
                     self.issue(code, name, &format!("/{}", param.name));
                     dropped = true;
                 }
@@ -694,6 +933,13 @@ impl<'a> Materializer<'a> {
             return rebuilt(args);
         }
         let args: Vec<Expr> = args.iter().map(|a| self.expr(a, scoped)).collect();
+        if name == "Filter" {
+            if let Some(Expr::Str(op)) = args.get(2) {
+                if FilterOp::parse(op).is_none() {
+                    self.issue(IssueCode::TypeMismatch, name, "/operator");
+                }
+            }
+        }
         if builtin_kind(name).is_some() || is_reserved(name) {
             return rebuilt(args);
         }
@@ -731,7 +977,11 @@ impl<'a> Materializer<'a> {
                 if !param.required || param.default.is_some() {
                     continue;
                 }
-                let code = if given.is_some() { IssueCode::NullRequired } else { IssueCode::MissingRequired };
+                let code = if given.is_some() {
+                    IssueCode::NullRequired
+                } else {
+                    IssueCode::MissingRequired
+                };
                 self.issue(code, name, &format!("/{}", param.name));
                 invalid = true;
                 continue;
@@ -755,6 +1005,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filter_with_unknown_operator_is_reported() {
+        let library = Library::from_json(&serde_json::json!({
+            "root": "Stack",
+            "components": {"Stack": {"signature": "Stack(children: any[])", "description": ""}},
+            "schema": {"$defs": {"Stack": {"properties": {"children": {}}, "required": ["children"]}}}
+        }))
+        .expect("library");
+        let result = parse("root = Stack(@Filter([1, 2], \"\", \"~=\", 1))", &library);
+        let codes: Vec<_> = result.errors.iter().map(|e| (e.code, e.path.as_str())).collect();
+        assert_eq!(codes, [(IssueCode::TypeMismatch, "/operator")]);
+        assert_eq!(
+            crate::builtins::call_function(
+                "Filter",
+                &[
+                    Value::Arr(vec![Value::Num(1.0)]),
+                    Value::Null,
+                    Value::Str("~=".into()),
+                    Value::Num(1.0)
+                ]
+            ),
+            Value::Arr(Vec::new())
+        );
+    }
+
+    #[test]
     fn streaming_matches_batch_at_every_prefix() {
         let library = Library::from_json(&serde_json::json!({
             "root": "Stack",
@@ -768,15 +1043,24 @@ mod tests {
             }}
         }))
         .expect("library");
-        let program = "```openui\n$n = 1\nroot = Stack([a, b, c])\n// note\na = Text(\"x\\n\" + $n)\nb = Text(\"(\")\nprose here\nb = Text(\"y\")\nc = Text(@Count([1, 2]) == 2 ? \"two\" : \"no\")\n```";
-        let mut stream = StreamParser::new(&library);
-        let mut prefix = String::new();
-        for ch in program.chars() {
-            prefix.push(ch);
-            let streamed = stream.push(&ch.to_string(), false);
-            let mut batch = parse(&prefix, &library);
-            batch.incomplete = true;
-            assert_eq!(streamed, batch, "after {prefix:?}");
+        let programs = [
+            "```openui\n$n = 1\nroot = Stack([a, b, c])\n// note\na = Text(\"x\\n\" + $n)\nb = Text(\"(\")\nprose here\nb = Text(\"y\")\nc = Text(@Count([1, 2]) == 2 ? \"two\" : \"no\")\n```",
+            // Settled statements that are shared, carry issues, refer forward, form a cycle,
+            // and get redefined after they settled.
+            "root = Stack([a, b, a, d, e])\na = Stack([t, t])\nt = Text()\nb = Text(\"b\", 1)\nq = Query(\"f\", {x: $n}, [])\nd = Stack([e])\ne = Stack([d])\nf = Text(\"unused\")\ng = $n > 0\n  ? 1\n  : 2\nt = Text(\"t2\")\nb = Text(\"b2\")\nh = Text(\"late\")\nroot = Stack([a, h])\n",
+        ];
+        for program in programs {
+            let mut stream = StreamParser::new(&library);
+            let mut prefix = String::new();
+            for ch in program.chars() {
+                prefix.push(ch);
+                let streamed = stream.push(&ch.to_string(), false);
+                let mut batch = parse(&prefix, &library);
+                batch.incomplete = true;
+                assert_eq!(streamed, batch, "after {prefix:?}");
+            }
+            assert_eq!(stream.result(true), parse(program, &library));
+            assert_eq!(stream.set(program, true), parse(program, &library));
         }
     }
 }

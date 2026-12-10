@@ -72,7 +72,8 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-pub fn tokenize(src: &str) -> Vec<Tok> {
+#[cfg(test)]
+pub(crate) fn tokenize(src: &str) -> Vec<Tok> {
     tokenize_spanned(src).into_iter().map(|(t, _)| t).collect()
 }
 

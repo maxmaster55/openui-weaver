@@ -462,10 +462,7 @@ fn conformance() {
         for dir in dirs(&area) {
             let id = format!("{}/{}", area.file_name().unwrap().to_string_lossy(), dir.file_name().unwrap().to_string_lossy());
             let caught = std::panic::catch_unwind(|| harness.run(&dir));
-            let diffs = caught.unwrap_or_else(|p| {
-                let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
-                vec![format!("panic: {}", msg.unwrap_or_default())]
-            });
+            let diffs = caught.unwrap_or_else(panic_diff);
             let outcome = if diffs.is_empty() { Outcome::Pass } else { Outcome::Fail };
             rows.push((id, outcome, diffs));
         }
@@ -474,10 +471,7 @@ fn conformance() {
         for dir in dirs(&area).into_iter().filter(|d| d.join("interactions.json").exists()) {
             let id = format!("interactions/{}/{}", area.file_name().unwrap().to_string_lossy(), dir.file_name().unwrap().to_string_lossy());
             let caught = std::panic::catch_unwind(|| run_interactions(&harness.library, &dir));
-            let diffs = caught.unwrap_or_else(|p| {
-                let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
-                vec![format!("panic: {}", msg.unwrap_or_default())]
-            });
+            let diffs = caught.unwrap_or_else(panic_diff);
             let outcome = if diffs.is_empty() { Outcome::Pass } else { Outcome::Fail };
             rows.push((id, outcome, diffs));
         }
@@ -518,4 +512,10 @@ fn conformance() {
         .filter(|id| !rows.iter().any(|(r, o, _)| r == id && *o == Outcome::Pass))
         .collect();
     assert!(regressions.is_empty(), "expected-pass cases failing: {regressions:?}");
+}
+
+/// A fixture that panicked fails with the panic message as its only diff.
+fn panic_diff(p: Box<dyn std::any::Any + Send>) -> Vec<String> {
+    let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+    vec![format!("panic: {}", msg.unwrap_or_default())]
 }
