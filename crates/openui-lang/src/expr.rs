@@ -1,13 +1,9 @@
 //! Pratt parser for one statement's expression (language.md §2.11). Tolerant like the reference:
 //! a missing closer or comma is accepted, an unexpected token reads as `null`.
 
-use crate::ast::{BinOp, CallSyntax, Expr, UnOp};
-use crate::builtins::is_builtin;
+use crate::ast::{BinOp, CallSyntax, Expr, UnOp, PREC_MEMBER, PREC_TERNARY, PREC_UNARY};
+use crate::builtins::builtin_kind;
 use crate::lexer::Tok;
-
-const PREC_TERNARY: u8 = 1;
-const PREC_UNARY: u8 = 8;
-const PREC_MEMBER: u8 = 9;
 
 pub fn parse_expression(tokens: &[Tok]) -> Expr {
     Pratt { tokens, pos: 0 }.expr(0)
@@ -103,7 +99,8 @@ impl Pratt<'_> {
             }
             // Built-ins need their `@`; only `Action` may be written bare.
             Tok::Type(name)
-                if *self.cur() == Tok::LParen && (!is_builtin(&name) || name == "Action") =>
+                if *self.cur() == Tok::LParen
+                    && (builtin_kind(&name).is_none() || name == "Action") =>
             {
                 self.call(name, CallSyntax::Plain)
             }

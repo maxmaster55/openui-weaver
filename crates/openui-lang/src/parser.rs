@@ -3,7 +3,7 @@
 //! runtime (state, queries, functions, actions) stay as [`Value::Deferred`] expressions.
 
 use crate::ast::{CallSyntax, Expr, UnOp};
-use crate::builtins::{builtin_kind, is_reserved, CallKind};
+use crate::builtins::{builtin_kind, is_reserved, CallKind, FilterOp};
 use crate::eval::state_default;
 use crate::expr::parse_expression;
 use crate::lexer::tokenize_spanned;
@@ -933,6 +933,13 @@ impl<'a> Materializer<'a> {
             return rebuilt(args);
         }
         let args: Vec<Expr> = args.iter().map(|a| self.expr(a, scoped)).collect();
+        if name == "Filter" {
+            if let Some(Expr::Str(op)) = args.get(2) {
+                if FilterOp::parse(op).is_none() {
+                    self.issue(IssueCode::TypeMismatch, name, "/operator");
+                }
+            }
+        }
         if builtin_kind(name).is_some() || is_reserved(name) {
             return rebuilt(args);
         }
@@ -996,6 +1003,31 @@ impl<'a> Materializer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_with_unknown_operator_is_reported() {
+        let library = Library::from_json(&serde_json::json!({
+            "root": "Stack",
+            "components": {"Stack": {"signature": "Stack(children: any[])", "description": ""}},
+            "schema": {"$defs": {"Stack": {"properties": {"children": {}}, "required": ["children"]}}}
+        }))
+        .expect("library");
+        let result = parse("root = Stack(@Filter([1, 2], \"\", \"~=\", 1))", &library);
+        let codes: Vec<_> = result.errors.iter().map(|e| (e.code, e.path.as_str())).collect();
+        assert_eq!(codes, [(IssueCode::TypeMismatch, "/operator")]);
+        assert_eq!(
+            crate::builtins::call_function(
+                "Filter",
+                &[
+                    Value::Arr(vec![Value::Num(1.0)]),
+                    Value::Null,
+                    Value::Str("~=".into()),
+                    Value::Num(1.0)
+                ]
+            ),
+            Value::Arr(Vec::new())
+        );
+    }
 
     #[test]
     fn streaming_matches_batch_at_every_prefix() {
