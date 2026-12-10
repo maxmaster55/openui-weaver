@@ -15,13 +15,7 @@
   - Wayland: `libwayland-client`, `libwayland-cursor`, `libxkbcommon`.
   - X11: `libX11`, `libXcursor`, `libXrandr`, `libXi`, `libxkbcommon-x11`.
   - Debian/Ubuntu: `sudo apt install libwayland-client0 libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6`.
-- **The Inter font, static weights Regular/Medium/SemiBold.** The renderer draws OpenUI's own look and will not fall back to another font. It stops with "the Inter font is not installed" if Inter is missing:
-
-  ```sh
-  curl -LO https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip
-  mkdir -p ~/.local/share/fonts/inter && python3 -m zipfile -e Inter-4.1.zip /tmp/inter \
-    && cp /tmp/inter/extras/ttf/Inter-{Regular,Medium,SemiBold}.ttf ~/.local/share/fonts/inter/
-  ```
+- **No font step.** Inter Regular/Medium/SemiBold (SIL OFL 1.1, `crates/openui-native/assets/fonts/OFL.txt`) is bundled into the binary (~1.2 MB). System fonts are still loaded as the fallback for glyphs Inter lacks (emoji, other scripts).
 
 ## Install and run
 

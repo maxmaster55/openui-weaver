@@ -38,8 +38,17 @@ pub struct Fonts {
     faces: [(Vec<u8>, u32); 3],
 }
 
-/// Loading system fonts takes ~100 ms: once per process. Fails when Inter is
-/// not installed, instead of drawing OpenUI in some other font.
+/// Inter 4 statics (SIL OFL 1.1, `assets/fonts/OFL.txt`), bundled so the
+/// panel needs no font install. ~1.2 MB of binary.
+const BUNDLED: [&[u8]; 3] = [
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+];
+
+/// Loading system fonts takes ~100 ms: once per process. Inter comes from the
+/// bundled faces; system fonts stay loaded as the fallback for glyphs Inter
+/// lacks (emoji, scripts).
 pub fn fonts() -> Result<&'static Fonts, String> {
     static FONTS: OnceLock<Result<Fonts, String>> = OnceLock::new();
     FONTS.get_or_init(load).as_ref().map_err(Clone::clone)
@@ -48,24 +57,32 @@ pub fn fonts() -> Result<&'static Fonts, String> {
 fn load() -> Result<Fonts, String> {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
+    // A system-installed Inter (maybe another version) would compete with the
+    // bundled faces in queries: drop it so drawing matches measuring.
+    let system_inter: Vec<_> = db
+        .faces()
+        .filter(|f| f.families.iter().any(|(n, _)| n == FAMILY))
+        .map(|f| f.id)
+        .collect();
+    for id in system_inter {
+        db.remove_face(id);
+    }
+    for data in BUNDLED {
+        db.load_font_data(data.to_vec());
+    }
     let face = |w: Weight| -> Result<(Vec<u8>, u32), String> {
         let q = fontdb::Query {
             families: &[fontdb::Family::Name(FAMILY)],
             weight: fontdb::Weight(w.css()),
             ..Default::default()
         };
-        let id = db.query(&q).ok_or_else(|| {
-            format!("the {FAMILY} font is not installed; put Inter-{{Regular,Medium,SemiBold}}.ttf in ~/.local/share/fonts")
-        })?;
+        let id = db.query(&q).ok_or_else(|| format!("the bundled {FAMILY} font did not load"))?;
         let (data, index) = db
             .with_face_data(id, |d, i| (d.to_vec(), i))
-            .ok_or("unreadable Inter font file")?;
+            .ok_or("unreadable Inter font data")?;
         let got = db.face(id).map(|f| f.weight.0);
         if got != Some(w.css()) {
-            return Err(format!(
-                "{FAMILY} weight {} is missing (found {got:?}); install Inter-{w:?}.ttf",
-                w.css()
-            ));
+            return Err(format!("bundled {FAMILY} weight {} is missing (found {got:?})", w.css()));
         }
         Ok((data, index))
     };

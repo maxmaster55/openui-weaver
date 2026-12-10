@@ -1,0 +1,1 @@
+root = Stack([AreaChart(["Mon", "Tue", "Wed", "Thu", "Fri"], [Series("Visits", [120, 180, 150, 210, 260])], "natural"), HorizontalBarChart(["Rust", "Go", "Zig"], [Series("Stars", [90, 70, 40]), Series("Forks", [30, 25, 10])]), SingleStackedBarChart(["Done", "Doing", "Todo"], [12, 5, 8]), RadialChart(["CPU", "RAM"], [62, 38])])
