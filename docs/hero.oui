@@ -1,0 +1,6 @@
+root = Stack([top, Stack([traffic, mix], "row", "l"), Stack([rollout, regions], "row", "l")], "column", "l")
+top = Card([CardHeader("Weekly operations", "All regions, Mon to Sun"), Stack([BoldText("number", "$48,210", "+8.2%", "metric", "lg"), BoldText("number", "1,204 orders", "+5.4%", "metric", "lg"), BoldText("number", "99.96% up", "+0.02%", "metric", "lg"), BoldText("number", "112 ms p95", "-9 ms", "metric", "lg")], "row"), TagBlock([Tag("Healthy", Icon("circle-check"), "md", "success"), Tag("1 incident", null, "md", "warning"), Tag("v2.14", null, "sm")])])
+traffic = Card([CardHeader("Requests", "thousands per day"), AreaChart(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], [Series("Requests", [120, 180, 150, 210, 260, 230, 290])], "natural")])
+mix = Card([CardHeader("Traffic by region"), RadialChart(["EMEA", "Americas", "APAC"], [46, 38, 16])])
+rollout = Card([CardHeader("Rollout v2.14"), Steps([StepsItem("Canary", "5% of EMEA, no errors"), StepsItem("Staged", "50% of all regions"), StepsItem("Full", "Scheduled for Friday")])])
+regions = Card([CardHeader("Latency"), Table([Col("Region", ["EMEA", "Americas", "APAC"]), Col("p95 ms", [95, 120, 140], "number"), Col("Errors %", [0.02, 0.04, 0.07], "number")])])

@@ -1,43 +1,53 @@
 # openui-weaver
 
-**OpenUI Lang, rendered natively in Rust.** openui-weaver reads [OpenUI Lang](https://github.com/thesysdev/openui) replies from a model while they stream in and draws them as real native UI. There is no browser, webview or JavaScript. A streaming parser and evaluator (`openui-lang`) feed a renderer (`openui-native`) that lays out with flexbox, rasterises with tiny-skia, and runs springs for reveals and count-ups. The demo window is plain winit + softbuffer. It runs on Wayland and on X11, the release binary is 9 MB, and peak RAM is about 23 MB. The parser passes every OpenUI Lang 1.0 spec fixture (71/71).
+**A native Rust renderer for [OpenUI Lang](https://github.com/thesysdev/openui).** It parses a model's reply while it streams and draws it as real UI. No browser, no webview, no UI toolkit: every pixel is drawn by the renderer itself, on Wayland and X11.
 
-<!-- TODO(Max): replace with the recorded demo video / GIF (see docs/demo-video.md). -->
-![demo: a reply streaming into a native window](docs/demo.gif)
+[![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue)](#license)
+[![OpenUI Lang spec: 71/71](https://img.shields.io/badge/spec%20fixtures-71%2F71-brightgreen)](#spec-conformance)
+[![Components: 62/82](https://img.shields.io/badge/components-62%2F82-yellowgreen)](#components)
+[![Rust](https://img.shields.io/badge/rust-stable-orange?logo=rust)](https://rustup.rs)
 
-> Render the GIF yourself with `cargo run --release -p openui-native-demo -- --gif docs/demo.gif`. It needs no display.
+<p align="center">
+  <img src="docs/hero.png" alt="A dashboard drawn by openui-native: KPIs, tags, an area chart, a donut chart, steps and a table" width="720">
+</p>
 
-## Requirements
+<sub>Rendered headless from [`docs/hero.oui`](docs/hero.oui): `cargo run --release -p openui-native-demo --example render -- docs/hero.oui docs/hero.png 760`.</sub>
 
-- **Rust:** a stable toolchain via [rustup](https://rustup.rs). There is no `rust-toolchain` file and no declared MSRV. The project is tested with rustc 1.100.0 and uses edition 2021.
-- **A C linker:** `cc`, from `build-essential` or `gcc`, which rustc uses to link. No `pkg-config` and no `-dev` headers are needed. winit is built with `wayland-dlopen`, and X11 goes through `x11-dl`, so the display libraries are loaded at run time.
-- **Run-time display libraries.** Every desktop already has these.
-  - Wayland: `libwayland-client`, `libwayland-cursor`, `libxkbcommon`.
-  - X11: `libX11`, `libXcursor`, `libXrandr`, `libXi`, `libxkbcommon-x11`.
-  - Debian/Ubuntu: `sudo apt install libwayland-client0 libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6`.
-- **No font step.** Inter Regular/Medium/SemiBold (SIL OFL 1.1, `crates/openui-native/assets/fonts/OFL.txt`) is bundled into the binary (~1.2 MB). System fonts are still loaded as the fallback for glyphs Inter lacks (emoji, other scripts).
+## Why
 
-## Install and run
+- **Native and small.** The demo is a ~9 MB release binary with ~23 MB peak RSS. The Inter font is bundled, so there is no font or system-package step.
+- **Streaming first.** The parser is incremental. Each chunk updates the UI in place; typed input, focus, selected tabs and running animations survive every update.
+- **Spec-complete parser.** `openui-lang` passes all 71 OpenUI Lang 1.0 fixture cases from the upstream repo, using the reference runner's comparison rules.
+
+## Streaming
+
+<p align="center">
+  <img src="docs/demo.gif" alt="An OpenUI Lang reply streaming into a native surface, then a form being filled and sent" width="560">
+</p>
+
+The bundled reply ([`reply.oui`](crates/openui-native-demo/assets/reply.oui)) arrives in 28-byte chunks every 70 ms, about the pace of a fast model. New nodes reveal on a spring and numbers count up. At the end a scripted click types a question and presses **Send**. The GIF is the demo's own headless output (`--gif`), not a screen recording.
+
+## Quick start
+
+Needs a stable Rust toolchain ([rustup](https://rustup.rs)) and a C linker (`cc`). No `pkg-config` or `-dev` packages: the Wayland and X11 libraries are loaded at run time.
 
 ```sh
-git clone https://github.com/maxmaster55/openui-weaver
-cd openui-weaver
+# Install the demo binary
+cargo install --git https://github.com/maxmaster55/openui-weaver openui-native-demo
+openui-native-demo                    # opens a window and streams the reply
+openui-native-demo --gif out.gif      # same run, headless, written to a GIF
+
+# Or from a checkout
+git clone https://github.com/maxmaster55/openui-weaver && cd openui-weaver
 cargo run --release -p openui-native-demo
+cargo test --workspace                # conformance, golden and interaction tests
 ```
 
-A window opens and `crates/openui-native-demo/assets/reply.oui` streams into it in 28-byte chunks every 70 ms, which is roughly the pace of a fast model. You can click buttons, type into inputs and press Send. winit picks Wayland when `WAYLAND_DISPLAY` is set and X11 otherwise. To force X11 on a Wayland session, run it with `WAYLAND_DISPLAY=`.
+winit picks Wayland when `WAYLAND_DISPLAY` is set and X11 otherwise; `WAYLAND_DISPLAY= openui-native-demo` forces X11. Desktops already ship the run-time libraries. On a minimal Debian/Ubuntu: `sudo apt install libwayland-client0 libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6`.
 
-The other entry points:
+## Use as a library
 
-```sh
-cargo run --release -p openui-native-demo -- --gif out.gif                # same run, headless, to a GIF
-cargo run --release -p openui-native-demo --example library -- out.png   # the library snippet below
-cargo test --workspace                                                    # conformance + golden + interaction tests
-```
-
-## Use it as a library
-
-This is the code in [`crates/openui-native-demo/examples/library.rs`](crates/openui-native-demo/examples/library.rs). It is built by `cargo test --workspace`, so it keeps compiling.
+From [`examples/library.rs`](crates/openui-native-demo/examples/library.rs), which `cargo test --workspace` compiles. Run it with `cargo run --release -p openui-native-demo --example library -- out.png`.
 
 ```rust
 use openui_lang::parser::StreamParser;
@@ -48,128 +58,100 @@ use tiny_skia::{Pixmap, Transform};
 let mut parser = StreamParser::new(library());
 let mut surface = Surface::new(library(), parser.push(chunks[0], false), 480.0, Box::new(NoTools), true)?;
 for (i, chunk) in chunks.iter().enumerate().skip(1) {
-    surface.update(parser.push(chunk, i + 1 == chunks.len())); // input and running springs survive
-    surface.advance(1.0 / 60.0);
+    surface.update(parser.push(chunk, i + 1 == chunks.len()));
+    surface.advance(1.0 / 60.0); // springs keep running between chunks
 }
 while surface.advance(1.0 / 60.0) {} // let reveals and count-ups settle
 
-for e in surface.press(x, y) { /* e.kind == "continue_conversation" → send e.message to the model */ }
-surface.key(Key::Char('a'));         // typed into the focused Input/TextArea
+// Input: presses return host events, keys go to the focused field.
+for e in surface.press(10.0, 10.0) {
+    println!("event {} {}", e.kind, e.message); // continue_conversation: send e.message to the model
+}
+surface.key(Key::Char('a'));
 
-// Draw into any caller-owned buffer: a window (softbuffer), a screenshot, a PNG.
+// Draw into any caller-owned buffer (a window, a screenshot, a PNG).
 let mut canvas = Pixmap::new(480, surface.height().ceil() as u32).ok_or("empty surface")?;
 surface.draw(&mut canvas.as_mut(), Transform::identity(), 1.0)?;
 ```
 
-Dependencies: `openui-lang` and `openui-native` (path or git), plus `tiny-skia = "0.12"`. To run actions such as `Query`, `Mutation` or `@Run`, pass a `ToolProvider` instead of `NoTools`. The full API is in [crates/openui-native/README.md](crates/openui-native/README.md).
+Dependencies: `openui-lang` and `openui-native` (git or path) plus `tiny-skia = "0.12"`. To run `Query`, `Mutation` or `@Run` actions, pass a `ToolProvider` instead of `NoTools`. API details: [crates/openui-native/README.md](crates/openui-native/README.md).
 
-## Spec coverage
+## Spec conformance
 
-`cargo test -p openui-lang --test conformance -- --nocapture` runs the OpenUI Lang 1.0 fixtures from the upstream repo (`spec/fixtures/1.0`). It uses the same comparison rules as the reference TypeScript runner: errors as a multiset, unresolved and orphans as sets, and streaming cases checked both chunk-by-chunk and as a batch parse.
+`cargo test -p openui-lang --test conformance -- --nocapture` runs every case in the upstream `spec/fixtures/1.0` tree; nothing is skipped or `#[ignore]`d. Errors are compared as a multiset, unresolved refs and orphans as sets, and streaming cases both chunk by chunk and as a batch parse. Fixtures are read from a sibling checkout at `../openui`, or from `OPENUI_FIXTURES=/path/to/openui/spec/fixtures/1.0`.
 
-By default the fixtures are read from a sibling checkout at `../openui`. To point elsewhere, set `OPENUI_FIXTURES=/path/to/openui/spec/fixtures/1.0`.
+| Category | Pass | Checks |
+|---|---:|---|
+| grammar | 7/7 | fences, comments, escapes, precedence, member access, round-trip |
+| streaming | 4/4 | chunked input equals the batch parse; late fences, truncated escapes |
+| entry | 7/7 | root selection |
+| evaluation | 9/9 | kinds, ref cycles, operators, builtins, custom functions |
+| errors | 12/12 | error codes, statement ids, structural error objects |
+| state | 5/5 | `$state` auto-declare, bindings, forms, validation |
+| actions | 10/10 | action plans, queries, mutations, custom actions |
+| editing | 5/5 | patch merge, delete, GC |
+| interactions | 12/12 | `interactions.json` replayed on the runtime: host events, state, tool calls |
+| **Total** | **71/71** | 59 program cases + 12 interaction checks |
 
-| Area | Cases | Pass | What it checks |
-|---|---:|---:|---|
-| grammar | 7 | 7/7 | fences, comments, escapes, precedence, member access, round-trip |
-| streaming | 4 | 4/4 | chunked input equals the batch parse, plus late fences and truncated escapes |
-| entry | 7 | 7/7 | root selection rules |
-| evaluation | 9 | 9/9 | kinds, ref cycles, operators, builtins, custom functions |
-| errors | 12 | 12/12 | error codes, statement ids, structural error objects |
-| state | 5 | 5/5 | `$state` auto-declare, bindings, forms, and validation rules (1 case with 19 sub-checks) |
-| actions | 10 | 10/10 | action plans, queries, mutations, custom actions |
-| editing | 5 | 5/5 | patch merge, delete and GC |
-| interactions (level 2) | 12 | 12/12 | `interactions.json` replayed on the runtime: host events, state, tool calls |
-| **Total** | **71** | **71/71** | 59 program cases (level 1) + 12 interaction checks (level 2) |
+The fixture folder holds 144 *files* (inputs, expected outputs, chunk lists, READMEs); together they make up these 71 cases.
 
-**Audit note.** Every case folder in the fixture tree is loaded. Nothing is skipped or `#[ignore]`d. The fixture folder holds 144 *files*, so an earlier count of "144 fixtures" counted files, not cases: 58 `expected.json` + 54 `input.oui` + 12 `interactions.json` + 9 `README.md` + 5 `patch.oui` + 4 `chunks.json` + 1 `validation.json` + `library.json`.
+## Components
 
-### Components
+`openui-native` draws **62 of the 82** components in react-ui's `openuiLibrary`, the library models are prompted with. Anything else becomes a visible `unsupported: <Name>` box instead of being dropped. Each group has golden-image tests in [`crates/openui-native/tests`](crates/openui-native/tests).
 
-Two libraries matter here, with different names:
+| Group | Components |
+|---|---|
+| Layout | Stack, Card, CardHeader, Tabs, TabItem, Accordion, AccordionItem, Separator, Steps, StepsItem |
+| Text | TextContent, Text, BoldText, IconText, Label, InlineHeader, TextCallout, Callout, MarkDownRenderer, CodeBlock |
+| Data | Table, Col, ListBlock, ListItem, Tag, TagBlock, Icon, MetricIndicatorInline, MetricIndicatorWithStrikethrough |
+| Charts | BarChart, LineChart, AreaChart, PieChart, RadialChart, HorizontalBarChart, SingleStackedBarChart, Series |
+| Forms | Form, FormControl, Input, TextArea, Select, SelectItem, CheckBoxGroup/Item, RadioGroup/Item, SwitchGroup/Item, Slider |
+| Actions | Buttons, Button, IconButton |
+| Choices, media | Chips, ChipItem, OptionCards, OptionCard, Image, ImageBlock, ImageGallery, ImageText, ImageTextLarge |
 
-1. The fixtures use a 12-component **test library** (`library.json`). It is parser-level, and `openui-lang` handles all of it.
-2. `openui-native` draws OpenUI's **react-ui `openuiLibrary`**, which is what models are prompted with. It implements 62 components, all names in react-ui's 82-entry `openuiLibrary` (`BarChart`, `LineChart` and `AreaChart` are the names react-ui's condensed charts register). Anything else is drawn as a visible `unsupported: <Name>` box, not dropped.
+| Forms | Charts | Lists |
+|:---:|:---:|:---:|
+| <img src="crates/openui-native/tests/golden/form.png" alt="Form controls" width="260"> | <img src="crates/openui-native/tests/golden/charts2.png" alt="Area, horizontal bar, stacked bar and radial charts" width="260"> | <img src="crates/openui-native/tests/golden/lists.png" alt="Lists, accordion and icon buttons" width="260"> |
 
-This table lists components only. Their props are given by the docs signatures: `openui_native::library()` renders the prompt signatures, and [crates/openui-native/README.md](crates/openui-native/README.md) describes them.
-
-| Component (props per docs signatures) | Drawn | Interactive | Golden test |
-|---|---|---|---|
-| Card, CardHeader, TextContent | ✓ | — | `card`, `text` |
-| Callout | ✓ | — | `callout` |
-| Steps, StepsItem | ✓ | — | `steps` |
-| Buttons, Button | ✓ | press runs the action plan | `buttons` |
-| Stack | ✓ | — | `stack` |
-| Table, Col | ✓ | — | `table` |
-| Tabs, TabItem | ✓ | switch tabs | `tabs` |
-| Form, FormControl | ✓ | form state on submit | `form` |
-| Input, TextArea | ✓ | keyboard editing, `$binding` write-back | `form` |
-| Select, SelectItem | ✓ | open, choose | `form` |
-| CheckBoxGroup/Item, RadioGroup/Item, SwitchGroup/Item | ✓ | toggle | `form` |
-| Slider | ✓ | press snaps to the nearest step | `form` |
-| BarChart, LineChart, PieChart, Series | ✓ | animated values | `charts` |
-| Image | placeholder (frame + alt) | — | `media` |
-| Separator, Tag, TagBlock, Icon | ✓ | — | `media`, `card` |
-| MarkDownRenderer, CodeBlock, InlineHeader, Label, TextCallout | ✓ (Markdown: headings, lists, fenced code; inline marks dropped; code in Inter, not monospace) | — | `markdown` |
-| Accordion, AccordionItem | ✓ | open one section at a time | `lists` |
-| ListBlock, ListItem, IconButton | ✓ | press runs the action | `lists` |
-| Text, BoldText, IconText, MetricIndicatorInline, MetricIndicatorWithStrikethrough | ✓ (previous value dimmed, not struck through) | — | `metrics` |
-| AreaChart, HorizontalBarChart, SingleStackedBarChart, RadialChart | ✓ (RadialChart drawn as a donut) | animated values | `charts2` |
-| Chips, ChipItem, OptionCards, OptionCard | ✓ (shows `defaultValue`; selection not yet interactive) | — | `choices` |
-| ImageBlock, ImageGallery, ImageText, ImageTextLarge | placeholder with alt text (no image loading) | — | `choices` |
-| anything else | `unsupported: <Name>` | — | `unsupported` |
-
-Not drawn yet (20): Carousel, Modal, DatePicker, EditableTable, EntityList, the Radar/Scatter charts with ScatterSeries/Point and Slice, and the `*CardBlock`/`*CardItem` composites (Snippet, Overview, Context, Composite, Visual).
-
-## Streaming
-
-- `StreamParser::push(chunk, complete)` is incremental. Statements behind a watermark are lexed, parsed and materialized once, so each chunk re-parses only the statements still being written. A closing fence or comment that rewrites earlier text resets the watermark. Every push returns a full `ParseResult`, with `incomplete` set until the stream ends. Conformance checks that the streamed result equals the batch parse.
-- `Surface::update` mounts the newer parse and replays the user's edits on top of it. Typed input, focus, the selected tabs and running springs survive each chunk. New nodes reveal on a 300 ms critically damped spring. Numbers in tables and charts count up on a 750 ms spring that never overshoots.
-- `Surface::advance(dt)` returns `false` once nothing is moving, so an idle window draws nothing.
+Interactive: buttons and icon buttons run their action plans, tabs switch, accordions open, inputs and text areas take keys with `$binding` write-back, selects open and choose, checkboxes/radios/switches toggle, sliders snap to the nearest step.
 
 ## Architecture
 
 ```text
- model tokens ──► openui-lang ────────────────────────► openui-native ──────────────────────► pixels
-                  StreamParser  (lexer, statements,     build.rs   component → Node
-                                 streaming re-parse)    weaver-layout   flexbox → rects (+ springs)
-                  eval / Env    (refs, $state, builtins) node.rs   Node → one SVG document
-                  Runtime       (actions, forms,        resvg / tiny-skia   SVG → RGBA Pixmap
-                                 queries, mutations)
-                  merge         (edit/patch replies)    Surface    update / advance / press / key / draw
-                                                              │
-                     ┌────────────────────────────────────────┴───────────────┐
-                     ▼                                                        ▼
-        openui-native-demo                                            weaver-overlay
-        winit + softbuffer window (Wayland/X11), --gif headless        desktop agent overlay (bonus app)
+model stream ─► openui-lang ─────────────────────► openui-native ──────────────────────► window
+  (chunks)      StreamParser  incremental parse     build     component → Node          Wayland / X11
+                eval / Env    refs, $state          layout    flexbox (weaver-layout)   winit + softbuffer
+                Runtime       actions, forms        paint     Node → SVG → tiny-skia    or PNG / GIF
+                merge         edit/patch replies    Surface   update · advance · press · key · draw
 ```
 
-Crates:
+| Crate | Role |
+|---|---|
+| [`openui-lang`](crates/openui-lang) | Streaming parser, evaluator, runtime, validation, patch merge. Pure Rust, no UI. |
+| [`openui-native`](crates/openui-native/README.md) | Renderer: component library, layout, paint, motion, input, `Surface`, golden tests. |
+| [`openui-native-demo`](crates/openui-native-demo) | Demo window, headless GIF mode, `library` and `render` examples. |
+| [`weaver-overlay`](crates/weaver-overlay/README.md) | Desktop agent overlay built on the renderer (see below). |
 
-- [`crates/openui-lang`](crates/openui-lang): the parser, evaluator, runtime, validation and patch merge. Pure Rust, with no UI.
-- [`crates/openui-native`](crates/openui-native/README.md): the native renderer, `Surface`, its component table, and the golden tests.
-- [`crates/openui-native-demo`](crates/openui-native-demo): the demo window and the headless GIF renderer.
-- [`crates/weaver-overlay`](crates/weaver-overlay/README.md): see below.
+## Built with
 
-Layout, charts, icons and motion come from small companion crates: `weaver-layout`, `weaver-charts`, `weaver-icons` and `weave-motion`. These are public git dependencies, locked by `Cargo.lock`.
+- [weave-motion](https://github.com/maxmaster55/weave-motion): critically damped springs for reveals (300 ms) and count-ups (750 ms, no overshoot).
+- [weaver-layout](https://github.com/maxmaster55/weaver-layout), [weaver-charts](https://github.com/maxmaster55/weaver-charts), [weaver-icons](https://github.com/maxmaster55/weaver-icons): flexbox layout, chart geometry, icons.
+- [resvg / tiny-skia](https://github.com/linebender/resvg) to rasterise, [winit](https://github.com/rust-windowing/winit) + [softbuffer](https://github.com/rust-windowing/softbuffer) for the window, [Inter](https://rsms.me/inter/) (SIL OFL 1.1) bundled.
 
-## Bonus: weaver-overlay
+## Built on it: weaver-overlay
 
-[`weaver-overlay`](crates/weaver-overlay/README.md) is a desktop agent overlay built on the same renderer. A hotkey captures the screen and asks a vision model about it. The answer streams back as OpenUI Lang and is drawn in a floating card, with `Highlight`/`Arrow`/`Step` anchors pointing at things on screen. It is a separate (Application-track) entry. The renderer submission is `openui-lang` + `openui-native` + the demo.
+[weaver-overlay](https://github.com/maxmaster55/weaver-overlay) is a desktop agent overlay. A hotkey captures the screen and asks a vision model about it; the answer streams back as OpenUI Lang into a floating card, with `Highlight`/`Arrow`/`Step` anchors pointing at things on screen. It lives in [`crates/weaver-overlay`](crates/weaver-overlay/README.md) and as a standalone repo, and is a separate (Application-track) entry. The renderer submission is `openui-lang` + `openui-native` + the demo.
 
-## Known gaps
+## Limitations
 
-- Components outside the table above are drawn as `unsupported`. `Image` is a placeholder; nothing is fetched.
-- Text editing is append and backspace only. There is no caret movement, selection, IME or clipboard.
+- **20 components not drawn yet:** Carousel, Modal, DatePicker, EditableTable, EntityList, the Radar and Scatter charts (with ScatterSeries, Point, Slice), and the `*CardBlock`/`*CardItem` composites.
+- **Markdown** renders headings, lists and fenced code but drops inline bold and links. Code uses Inter, not a monospace font.
+- **Images** are placeholders (frame + alt text); nothing is fetched.
+- **Chips and OptionCards** show their default value but are not clickable yet.
+- **Text editing** is append and backspace only: no caret movement, selection, IME or clipboard.
+- `MetricIndicatorWithStrikethrough` dims the previous value instead of striking it through. `RadialChart` is drawn as a donut.
 - The demo ships no `ToolProvider`, so queries and mutations resolve to their defaults.
 
 ## License
 
-Licensed under either of
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
-
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Unless you state otherwise, contributions are dual licensed the same way, without additional terms.
