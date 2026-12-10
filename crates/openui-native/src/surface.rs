@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use openui_lang::library::Library;
 use openui_lang::parser::{IssueCode, ParseResult};
 use openui_lang::runtime::{ActionEvent, Runtime, ToolProvider};
-use openui_lang::value::Value;
+use openui_lang::value::{Element, Value};
 use resvg::usvg;
 use tiny_skia::{Pixmap, Transform};
 use weaver_layout::{AnimatedLayout, Rect};
@@ -117,6 +117,8 @@ pub struct Surface {
     motion: Option<Motion>,
     /// Parse issues, drawn as notes under the reply instead of being dropped.
     issues: Vec<String>,
+    /// Components the host draws itself, left out of the surface.
+    host: &'static [&'static str],
     placed: Placed,
 }
 
@@ -156,6 +158,7 @@ impl Surface {
             edits: Vec::new(),
             motion,
             issues,
+            host: &[],
             placed: Placed::new(Node::group(weaver_layout::Style::column(), Vec::new()), width),
         };
         s.relayout();
@@ -173,6 +176,12 @@ impl Surface {
         self.relayout();
     }
 
+    /// Leave `names` out: the host draws them (the overlay's screen anchors).
+    pub fn hosting(&mut self, names: &'static [&'static str]) {
+        self.host = names;
+        self.relayout();
+    }
+
     pub fn resize(&mut self, width: f64) {
         self.width = width;
         self.relayout();
@@ -184,6 +193,11 @@ impl Surface {
 
     pub fn focus(&self) -> &Focus {
         &self.focus
+    }
+
+    /// Parse problems are drawn as notes (unknown components, bad arguments).
+    pub fn has_issues(&self) -> bool {
+        !self.issues.is_empty()
     }
 
     pub fn height(&self) -> f64 {
@@ -227,7 +241,7 @@ impl Surface {
     }
 
     fn relayout(&mut self) {
-        let tree = self.runtime.tree();
+        let tree = self.runtime.tree().map(|e| strip(e, self.host));
         let store = |name: &str| self.runtime.get(name);
         let tabs = |key: &str| self.tabs.get(key).cloned();
         let numbers: &dyn Numbers = match &self.motion {
@@ -385,6 +399,26 @@ impl Surface {
         };
         paint_svg(&self.placed.svg(motion), &mut pm, 0.0, 0.0)?;
         Ok(pm)
+    }
+}
+
+fn strip(mut e: Element, host: &[&str]) -> Element {
+    for (_, v) in &mut e.props {
+        strip_value(v, host);
+    }
+    e
+}
+
+fn strip_value(v: &mut Value, host: &[&str]) {
+    let hosted = |v: &Value| matches!(v, Value::Element(e) if host.contains(&e.type_name.as_str()));
+    match v {
+        Value::Arr(items) => {
+            items.retain(|i| !hosted(i));
+            items.iter_mut().for_each(|i| strip_value(i, host));
+        }
+        v if hosted(v) => *v = Value::Null,
+        Value::Element(e) => e.props.iter_mut().for_each(|(_, p)| strip_value(p, host)),
+        _ => {}
     }
 }
 

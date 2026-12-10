@@ -2832,6 +2832,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "openui-lang",
+ "openui-native",
  "resvg",
  "rustix 1.1.6",
  "serde_json",
