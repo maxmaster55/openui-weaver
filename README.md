@@ -89,7 +89,7 @@ By default the fixtures are read from a sibling checkout at `../openui`. To poin
 Two libraries matter here, with different names:
 
 1. The fixtures use a 12-component **test library** (`library.json`). It is parser-level, and `openui-lang` handles all of it.
-2. `openui-native` draws OpenUI's **react-ui `openuiLibrary`**, which is what models are prompted with. It implements 35 components. 33 of them are names in react-ui's 82-entry `openuiLibrary`; the other two, `BarChart` and `LineChart`, are react-ui chart group members. Anything else is drawn as a visible `unsupported: <Name>` box, not dropped.
+2. `openui-native` draws OpenUI's **react-ui `openuiLibrary`**, which is what models are prompted with. It implements 54 components, all names in react-ui's 82-entry `openuiLibrary` (`BarChart`, `LineChart` and `AreaChart` are the names react-ui's condensed charts register). Anything else is drawn as a visible `unsupported: <Name>` box, not dropped.
 
 This table lists components only. Their props are given by the docs signatures: `openui_native::library()` renders the prompt signatures, and [crates/openui-native/README.md](crates/openui-native/README.md) describes them.
 
@@ -110,9 +110,14 @@ This table lists components only. Their props are given by the docs signatures: 
 | BarChart, LineChart, PieChart, Series | ✓ | animated values | `charts` |
 | Image | placeholder (frame + alt) | — | `media` |
 | Separator, Tag, TagBlock, Icon | ✓ | — | `media`, `card` |
+| MarkDownRenderer, CodeBlock, InlineHeader, Label, TextCallout | ✓ (Markdown: headings, lists, fenced code; inline marks dropped; code in Inter, not monospace) | — | `markdown` |
+| Accordion, AccordionItem | ✓ | open one section at a time | `lists` |
+| ListBlock, ListItem, IconButton | ✓ | press runs the action | `lists` |
+| Text, BoldText, IconText, MetricIndicatorInline, MetricIndicatorWithStrikethrough | ✓ (previous value dimmed, not struck through) | — | `metrics` |
+| AreaChart, HorizontalBarChart, SingleStackedBarChart, RadialChart | ✓ (RadialChart drawn as a donut) | animated values | `charts2` |
 | anything else | `unsupported: <Name>` | — | `unsupported` |
 
-Not drawn yet: Accordion, Carousel, Modal, DatePicker, CodeBlock, MarkDownRenderer, TextCallout, Label, Chips, OptionCards, EditableTable, EntityList, ListBlock, IconButton, the Area/Radar/Radial/Scatter/HorizontalBar/condensed charts, the `*CardBlock` composites, and the `Text`/`BoldText`/`IconText`/`ImageText`/`MetricIndicator*` card items. Of the fixture test library, the renderer has no `Text` or `Metric` component of its own, so those two draw as `unsupported`.
+Not drawn yet (28): Carousel, Modal, DatePicker, Chips/ChipItem, OptionCards/OptionCard, EditableTable, EntityList, ImageBlock, ImageGallery, ImageText, ImageTextLarge, the Radar/Scatter charts with ScatterSeries/Point and Slice, and the `*CardBlock`/`*CardItem` composites (Snippet, Overview, Context, Composite, Visual).
 
 ## Streaming
 
