@@ -82,7 +82,7 @@ fn load() -> Result<Fonts, String> {
 }
 
 impl Fonts {
-    pub fn resolver(&self) -> &usvg::FontdbResolver {
+    pub(crate) fn resolver(&self) -> &usvg::FontdbResolver {
         &self.resolver
     }
 

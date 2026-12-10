@@ -36,20 +36,19 @@ pub enum Key {
 
 /// What [`Focus`] reacts to.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Event {
+pub(crate) enum Event {
     Press(Option<Hit>),
     Key(Key),
 }
 
 impl Focus {
-    pub fn reduce(self, event: &Event) -> Focus {
+    pub(crate) fn reduce(self, event: &Event) -> Focus {
         match (self, event) {
             (_, Event::Press(Some(Hit::Edit(field)))) => Focus::Editing { field: field.clone() },
             (Focus::Choosing { field: open }, Event::Press(Some(Hit::OpenSelect(field)))) if open == *field => Focus::Idle,
             (_, Event::Press(Some(Hit::OpenSelect(field)))) => Focus::Choosing { field: field.clone() },
-            (_, Event::Press(_)) => Focus::Idle,
             (Focus::Editing { field }, Event::Key(Key::Enter)) if field.component == "TextArea" => Focus::Editing { field },
-            (_, Event::Key(Key::Escape | Key::Enter)) => Focus::Idle,
+            (_, Event::Press(_) | Event::Key(Key::Escape | Key::Enter)) => Focus::Idle,
             (focus, Event::Key(_)) => focus,
         }
     }

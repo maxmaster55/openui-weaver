@@ -2,8 +2,7 @@
 
 use openui_lang::parser::{parse, StreamParser};
 use openui_lang::value::Value;
-use openui_native::node::Hit;
-use openui_native::{library, Focus, Key, NoTools, Surface};
+use openui_native::{library, Focus, Hit, Key, NoTools, Surface};
 
 fn surface(src: &str, animate: bool) -> Surface {
     Surface::new(library(), parse(src, library()), 480.0, Box::new(NoTools), animate).expect("Inter is installed")
