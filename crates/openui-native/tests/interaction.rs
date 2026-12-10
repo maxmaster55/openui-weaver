@@ -130,3 +130,50 @@ fn a_reply_calling_an_unknown_tool_still_renders() {
     let mut s = surface("root = Stack([TextContent(\"Rows\")])\nrows = Query(\"list_rows\", {}, [])\n", false);
     assert!(s.raster().expect("renders").width() > 0);
 }
+
+fn clean(src: &str) {
+    let result = parse(src, library());
+    assert!(result.errors.is_empty(), "parse errors: {:?}", result.errors);
+    assert!(result.unresolved.is_empty() && !result.incomplete, "unresolved: {:?}", result.unresolved);
+}
+
+/// The sign-up example from https://www.openui.com/docs/openui-lang/syntax,
+/// verbatim: it parses clean, renders, and its buttons reach the assistant.
+#[test]
+fn docs_sign_up_example_parses_renders_and_submits() {
+    let src = r#"root = Stack([title, form])
+title = TextContent("Sign up", "large-heavy")
+form = Form("signup", actions, [nameField, emailField])
+nameField = FormControl("Name", Input("name", "Your name", "text", {required: true}))
+emailField = FormControl("Email", Input("email", "you@example.com", "email", {required: true, email: true}))
+actions = Buttons([submitBtn, cancelBtn], "row")
+submitBtn = Button("Submit", @ToAssistant("Sign me up"), "primary")
+cancelBtn = Button("Cancel", @ToAssistant("Cancel sign up"), "secondary")"#;
+    clean(src);
+    let mut s = surface(src, false);
+    assert!(s.height() > 100.0);
+    let pm = s.raster().expect("renders");
+    assert!(pm.width() > 0 && pm.height() > 0);
+    let edits = s.hits().into_iter().filter(|(h, _)| matches!(h, Hit::Edit(_))).count();
+    assert_eq!(edits, 2, "both inputs are editable");
+    let (x, y) = centre(&s, |h| matches!(h, Hit::Button { .. }));
+    let events = s.press(x, y);
+    assert_eq!(events[0].message, "Sign me up");
+    assert_eq!(events[0].form_name.as_deref(), Some("signup"));
+}
+
+/// react-ui's Card takes Stack's flex props: a row Card puts children side by side.
+#[test]
+fn card_takes_stack_flex_props() {
+    let row_src = r#"root = Card([TextContent("a"), TextContent("b"), TextContent("c")], "card", "row", "l", "center", "between", false)"#;
+    clean(row_src);
+    let col = surface(r#"root = Card([TextContent("a"), TextContent("b"), TextContent("c")])"#, false);
+    let row = surface(row_src, false);
+    assert!(row.height() < col.height(), "a row is shorter than a column: {} vs {}", row.height(), col.height());
+}
+
+#[test]
+fn select_takes_a_size_after_value() {
+    clean(r#"root = Stack([Select("plan", [SelectItem("free", "Free")], "Pick one", null, null, "large")])"#);
+    clean(r#"root = Stack([Icon("house", "home", 20), TagBlock([Tag("a")], "lg"), Callout("info", "T", "D", true)])"#);
+}

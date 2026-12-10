@@ -53,7 +53,16 @@ const RULES: Param = opt("rules", Ty::Obj);
 pub const COMPONENTS: &[Component] = &[
     Component {
         name: "Card",
-        params: &[req("children", Ty::List(CONTENT)), opt("variant", Ty::Enum(&["card", "sunk", "clear"]))],
+        // react-ui: CardSchema.merge(FlexPropsSchema), laid out like a Stack.
+        params: &[
+            req("children", Ty::List(CONTENT)),
+            opt("variant", Ty::Enum(&["card", "sunk", "clear"])),
+            opt("direction", Ty::Enum(&["row", "column"])),
+            opt("gap", Ty::Enum(&["none", "xs", "s", "m", "l", "xl", "2xl"])),
+            opt("align", Ty::Enum(&["start", "center", "end", "stretch", "baseline"])),
+            opt("justify", Ty::Enum(&["start", "center", "end", "between", "around", "evenly"])),
+            opt("wrap", Ty::Bool),
+        ],
         description: "A surface that groups content",
     },
     Component {
@@ -72,6 +81,7 @@ pub const COMPONENTS: &[Component] = &[
             req("variant", Ty::Enum(&["info", "warning", "error", "success", "neutral"])),
             req("title", Ty::Str),
             req("description", Ty::Str),
+            opt("visible", Ty::Bind("boolean")),
         ],
         description: "A highlighted message",
     },
@@ -171,6 +181,7 @@ pub const COMPONENTS: &[Component] = &[
             opt("placeholder", Ty::Str),
             RULES,
             opt("value", Ty::Bind("string")),
+            opt("size", Ty::Enum(&["small", "medium", "large"])),
         ],
         description: "A dropdown",
     },
@@ -296,12 +307,13 @@ pub const COMPONENTS: &[Component] = &[
     },
     Component {
         name: "TagBlock",
-        params: &[req("tags", Ty::List("Tag"))],
+        params: &[req("tags", Ty::List("Tag")), opt("size", Ty::Enum(&["sm", "md", "lg"]))],
         description: "A wrapping row of tags",
     },
     Component {
         name: "Icon",
-        params: &[req("name", Ty::Str), opt("size", Ty::Num)],
+        // react-ui: (name, category?); `size` in px is ours, after them.
+        params: &[req("name", Ty::Str), opt("category", Ty::Str), opt("size", Ty::Num)],
         description: "A Lucide icon by name",
     },
 ];

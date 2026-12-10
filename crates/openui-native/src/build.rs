@@ -201,14 +201,16 @@ impl Builder<'_> {
         node.keyed(key)
     }
 
+    /// A surface around its children, laid out like a Stack (react-ui's
+    /// Card takes the same direction/gap/align/justify/wrap props).
     fn card(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
         let (fill, stroke, p) = match s(e, "variant") {
             Some("sunk") => (Some(SUNK), None, SPACE_L),
             Some("clear") => (None, None, 0.0),
             _ => (Some(SURFACE), Some(BORDER), SPACE_L),
         };
-        let kids = self.children(e.prop("children"), key, w - 2.0 * p, form);
-        Node::boxed(Style::column().width(w).padding(p).gap(SPACE_M), fill, stroke, RADIUS_3XL, kids)
+        let inner = self.flex(e, key, w - 2.0 * p, form);
+        Node::boxed(Style::column().width(w).padding(p), fill, stroke, RADIUS_3XL, vec![inner])
     }
 
     fn buttons(&mut self, e: &Element, w: f64, form: Option<&str>) -> Node {
@@ -220,6 +222,11 @@ impl Builder<'_> {
     }
 
     fn stack(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
+        self.flex(e, key, w, form)
+    }
+
+    /// Children laid out by the flex props (direction, gap, align, justify, wrap).
+    fn flex(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
         let gap = match s(e, "gap") {
             Some("none") => 0.0,
             Some("xs") => SPACE_2XS,

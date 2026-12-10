@@ -1,1 +1,1 @@
-root = Stack([Image("Architecture diagram"), Separator(), Stack([Icon("house", 20), Icon("settings", 20), Icon("bell", 20)], "row", "s")])
+root = Stack([Image("Architecture diagram"), Separator(), Stack([Icon("house", null, 20), Icon("settings", null, 20), Icon("bell", null, 20)], "row", "s")])
