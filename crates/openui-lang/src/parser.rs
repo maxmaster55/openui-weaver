@@ -115,6 +115,7 @@ enum Kind {
     Mutation,
 }
 
+#[derive(Clone)]
 struct Statement {
     id: String,
     kind: Kind,
@@ -149,16 +150,30 @@ pub fn parse(input: &str, library: &Library) -> ParseResult {
         };
     }
     let (closed, incomplete) = auto_close(&cleaned);
-    let raw = split(&tokenize_spanned(&closed));
-    let count = raw.len();
+    assemble(statements(&closed).into_iter().map(|(_, s)| s), incomplete, library)
+}
+
+/// The statements of `text`, each with the byte offset where it starts.
+fn statements(text: &str) -> Vec<(usize, Statement)> {
+    split(&tokenize_spanned(text))
+        .into_iter()
+        .map(|r| {
+            let expr = parse_expression(&r.tokens);
+            let stmt = Statement {
+                kind: classify(r.lhs, &expr),
+                id: r.id,
+                expr,
+            };
+            (r.start, stmt)
+        })
+        .collect()
+}
+
+fn assemble(parsed: impl IntoIterator<Item = Statement>, incomplete: bool, library: &Library) -> ParseResult {
     let mut stmts: Vec<Statement> = Vec::new();
-    for r in raw {
-        let expr = parse_expression(&r.tokens);
-        let stmt = Statement {
-            kind: classify(r.lhs, &expr),
-            id: r.id,
-            expr,
-        };
+    let mut count = 0;
+    for stmt in parsed {
+        count += 1;
         // A redefinition replaces the earlier statement but keeps its position.
         match stmts.iter_mut().find(|s| s.id == stmt.id) {
             Some(slot) => *slot = stmt,
@@ -174,17 +189,27 @@ pub fn parse(input: &str, library: &Library) -> ParseResult {
     build(&stmts, library, incomplete, count)
 }
 
-/// Accumulates streamed chunks; every result is a full parse of the text so far.
+/// Incremental parsing: statements behind a watermark are parsed once and reused, so each
+/// chunk only re-lexes the statements still being written.
 pub struct StreamParser<'a> {
     library: &'a Library,
     buffer: String,
+    /// Preprocessed text up to the watermark, and the statements it holds.
+    settled: String,
+    settled_stmts: Vec<Statement>,
 }
+
+/// Statements kept above the watermark: the last may still grow, and the one before it is only
+/// known to have ended once the last one's first line is complete.
+const OPEN_STATEMENTS: usize = 2;
 
 impl<'a> StreamParser<'a> {
     pub fn new(library: &'a Library) -> StreamParser<'a> {
         StreamParser {
             library,
             buffer: String::new(),
+            settled: String::new(),
+            settled_stmts: Vec::new(),
         }
     }
 
@@ -200,8 +225,29 @@ impl<'a> StreamParser<'a> {
         self.result(complete)
     }
 
-    pub fn result(&self, complete: bool) -> ParseResult {
-        let mut result = parse(&self.buffer, self.library);
+    pub fn result(&mut self, complete: bool) -> ParseResult {
+        let cleaned = preprocess(&self.buffer);
+        if cleaned.is_empty() {
+            return ParseResult {
+                incomplete: true,
+                ..ParseResult::default()
+            };
+        }
+        // Preprocessing can rewrite earlier text (a closing fence, a comment); start over then.
+        if !cleaned.starts_with(&self.settled) {
+            self.settled.clear();
+            self.settled_stmts.clear();
+        }
+        let tail = &cleaned[self.settled.len()..];
+        let (closed, incomplete) = auto_close(tail);
+        let mut fresh = statements(&closed);
+        if fresh.len() > OPEN_STATEMENTS {
+            let keep = fresh.len() - OPEN_STATEMENTS;
+            self.settled.push_str(&tail[..fresh[keep].0]);
+            self.settled_stmts.extend(fresh.drain(..keep).map(|(_, s)| s));
+        }
+        let all = self.settled_stmts.iter().cloned().chain(fresh.into_iter().map(|(_, s)| s));
+        let mut result = assemble(all, incomplete, self.library);
         result.incomplete |= !complete;
         result
     }
@@ -701,5 +747,36 @@ impl<'a> Materializer<'a> {
             invalid = true;
         }
         (!invalid).then_some(args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_matches_batch_at_every_prefix() {
+        let library = Library::from_json(&serde_json::json!({
+            "root": "Stack",
+            "components": {
+                "Stack": {"signature": "Stack(children: any[])", "description": ""},
+                "Text": {"signature": "Text(text: string)", "description": ""}
+            },
+            "schema": {"$defs": {
+                "Stack": {"properties": {"children": {}}, "required": ["children"]},
+                "Text": {"properties": {"text": {"type": "string"}}, "required": ["text"]}
+            }}
+        }))
+        .expect("library");
+        let program = "```openui\n$n = 1\nroot = Stack([a, b, c])\n// note\na = Text(\"x\\n\" + $n)\nb = Text(\"(\")\nprose here\nb = Text(\"y\")\nc = Text(@Count([1, 2]) == 2 ? \"two\" : \"no\")\n```";
+        let mut stream = StreamParser::new(&library);
+        let mut prefix = String::new();
+        for ch in program.chars() {
+            prefix.push(ch);
+            let streamed = stream.push(&ch.to_string(), false);
+            let mut batch = parse(&prefix, &library);
+            batch.incomplete = true;
+            assert_eq!(streamed, batch, "after {prefix:?}");
+        }
     }
 }
