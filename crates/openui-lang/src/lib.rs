@@ -11,4 +11,5 @@ pub mod parser;
 pub mod preprocess;
 pub mod serialize;
 pub mod statements;
+pub mod validate;
 pub mod value;

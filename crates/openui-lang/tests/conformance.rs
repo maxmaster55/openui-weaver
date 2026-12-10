@@ -6,6 +6,7 @@ use openui_lang::eval::{Env, HostFn};
 use openui_lang::library::Library;
 use openui_lang::merge::merge_statements;
 use openui_lang::serialize::json_to_openui;
+use openui_lang::validate::{parse_structured_rules, validate};
 use openui_lang::parser::{parse, Issue, ParseResult, StreamParser};
 use openui_lang::value::{ActionStep, Element, Value};
 use serde_json::{json, Map, Value as Json};
@@ -69,19 +70,12 @@ const EXPECTED_PASS: &[&str] = &[
     "state/002-binding-two-way",
     "state/003-form-scope",
     "state/004-form-page-level",
+    "state/005-validation-rules",
     "streaming/001-worked-example",
     "streaming/003-multiline-ternary-across-chunks",
     "streaming/005-fence-arrives-late",
     "streaming/006-truncated-string-escape",
 ];
-
-/// Fixture parts that are not implemented yet.
-fn skip_reason(dir: &Path) -> Option<&'static str> {
-    if dir.join("validation.json").exists() {
-        return Some("milestone 3: structured validators");
-    }
-    None
-}
 
 fn fixtures_root() -> PathBuf {
     match std::env::var_os("OPENUI_FIXTURES") {
@@ -210,6 +204,9 @@ impl Harness {
     }
 
     fn run(&self, dir: &Path) -> Vec<String> {
+        if dir.join("validation.json").exists() {
+            return run_validation(dir);
+        }
         let expected = read_json(&dir.join("expected.json")).as_object().cloned().expect("expected.json is an object");
         let chunks = dir.join("chunks.json");
         if chunks.exists() {
@@ -260,6 +257,21 @@ fn statement_ids(program: &str) -> Vec<String> {
         .collect()
 }
 
+fn run_validation(dir: &Path) -> Vec<String> {
+    let spec = read_json(&dir.join("validation.json"));
+    let cases = spec["cases"].as_array().expect("validation.json cases");
+    cases
+        .iter()
+        .enumerate()
+        .filter_map(|(i, case)| {
+            let rules = parse_structured_rules(&Value::from_json(&case["rules"])).unwrap_or_else(|e| panic!("case {i}: {e}"));
+            let error = validate(&Value::from_json(&case["value"]), &rules);
+            (error.is_none() != case["valid"].as_bool().expect("valid flag"))
+                .then(|| format!("case {i} {} {}: got {error:?}", case["rules"], case["value"]))
+        })
+        .collect()
+}
+
 fn read_json(path: &Path) -> Json {
     let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -298,7 +310,6 @@ fn dirs(path: &Path) -> Vec<PathBuf> {
 enum Outcome {
     Pass,
     Fail,
-    Skip(&'static str),
 }
 
 #[test]
@@ -323,10 +334,6 @@ fn conformance() {
     for area in dirs(&root) {
         for dir in dirs(&area) {
             let id = format!("{}/{}", area.file_name().unwrap().to_string_lossy(), dir.file_name().unwrap().to_string_lossy());
-            if let Some(reason) = skip_reason(&dir) {
-                rows.push((id, Outcome::Skip(reason), Vec::new()));
-                continue;
-            }
             let caught = std::panic::catch_unwind(|| harness.run(&dir));
             let diffs = caught.unwrap_or_else(|p| {
                 let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
@@ -337,21 +344,19 @@ fn conformance() {
         }
     }
 
-    let mut areas: Vec<(String, [usize; 3])> = Vec::new();
+    let mut areas: Vec<(String, [usize; 2])> = Vec::new();
     for (id, outcome, diffs) in &rows {
         let area = id.split('/').next().unwrap().to_string();
         if areas.last().is_none_or(|(a, _)| *a != area) {
-            areas.push((area, [0; 3]));
+            areas.push((area, [0; 2]));
         }
         let counts = &mut areas.last_mut().unwrap().1;
         match outcome {
             Outcome::Pass => counts[0] += 1,
             Outcome::Fail => counts[1] += 1,
-            Outcome::Skip(_) => counts[2] += 1,
         }
         match outcome {
             Outcome::Pass => println!("PASS {id}"),
-            Outcome::Skip(why) => println!("SKIP {id} ({why})"),
             Outcome::Fail => {
                 println!("FAIL {id}");
                 for d in diffs {
@@ -362,9 +367,9 @@ fn conformance() {
     }
     let total = rows.len();
     let passed = rows.iter().filter(|r| r.1 == Outcome::Pass).count();
-    println!("\narea        pass fail skip");
-    for (area, [p, f, s]) in &areas {
-        println!("{area:<11} {p:>4} {f:>4} {s:>4}");
+    println!("\narea        pass fail");
+    for (area, [p, f]) in &areas {
+        println!("{area:<11} {p:>4} {f:>4}");
     }
     println!("conformance: {passed}/{total} pass");
 
