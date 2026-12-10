@@ -60,7 +60,9 @@ pub struct NoTools;
 
 impl ToolProvider for NoTools {
     fn call(&mut self, tool: &str, _: &Value) -> Option<Value> {
-        panic!("this host has no tools, but the reply called `{tool}`")
+        // Replies come from a model: an unknown tool is bad input, not a host bug, so it must not crash the host.
+        eprintln!("openui-native: reply called tool `{tool}`, but this host has no tools");
+        None
     }
 }
 

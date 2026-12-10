@@ -124,3 +124,9 @@ fn every_component_in_the_table_is_drawn_not_reported_unsupported() {
         assert!(src, "no golden case draws {frag}");
     }
 }
+
+#[test]
+fn a_reply_calling_an_unknown_tool_still_renders() {
+    let mut s = surface("root = Stack([TextContent(\"Rows\")])\nrows = Query(\"list_rows\", {}, [])\n", false);
+    assert!(s.raster().expect("renders").width() > 0);
+}
