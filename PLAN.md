@@ -8,7 +8,7 @@ One track prize per build; "Hottest Build" (most upvotes) stacks on top.
 React/RN/Vue/Svelte/Angular/SwiftUI/Compose/channels only).
 Judged: spec coverage · streaming quality · the code. Must have install steps + working example.
 - `openui-lang` crate: streaming parser + evaluator for OpenUI Lang 1.0 (spec/language.md),
-  editing/patch semantics. Proof of coverage = pass all 144 fixtures in openui/spec/fixtures/1.0, CI badge.
+  editing/patch semantics. Proof of coverage = pass all 71 fixture cases (144 files) in openui/spec/fixtures/1.0, CI badge.
 - Mapper: openuiLibrary components (Stack, Card, TextContent, Form, Input, Select, Button(s), Tabs,
   Table, BarChart, ...) -> weaver_ui Nodes; @ToAssistant actions -> weaver commands.
 - Render: weaver_ui animated Scene (pen-traced borders, spring glides, chart morphs) to
