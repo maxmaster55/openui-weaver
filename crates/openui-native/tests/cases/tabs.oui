@@ -1,0 +1,1 @@
+root = Stack([Tabs([TabItem("one", "Overview", [TextContent("The overview tab is selected first.")]), TabItem("two", "Details", [TextContent("Details here.")]), TabItem("three", "Logs", [TextContent("Logs here.")])])])

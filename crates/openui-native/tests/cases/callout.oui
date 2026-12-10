@@ -1,0 +1,1 @@
+root = Stack([Callout("info", "Heads up", "Deploys pause at 18:00."), Callout("warning", "Disk at 91%", "Clean /var/log soon."), Callout("error", "Build failed", "3 tests failed on main."), Callout("success", "Backup done", "42 GB in 3 min."), Callout("neutral", "Note", "Nothing else to report.")], "column", "s")

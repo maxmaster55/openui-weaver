@@ -838,6 +838,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "openui-native"
+version = "0.1.0"
+dependencies = [
+ "openui-lang",
+ "resvg",
+ "serde_json",
+ "skrifa",
+ "tiny-skia",
+ "weaver-charts",
+ "weaver-icons",
+ "weaver-layout",
+ "weaver-motion",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1516,9 +1531,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "weaver-charts"
+version = "0.1.0"
+
+[[package]]
+name = "weaver-icons"
+version = "0.1.0"
+
+[[package]]
+name = "weaver-layout"
+version = "0.1.0"
+dependencies = [
+ "weaver-motion",
+]
+
+[[package]]
 name = "weaver-motion"
 version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weave-motion#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
 
 [[package]]
 name = "weaver-overlay"

@@ -1,0 +1,795 @@
+//! OpenUI components as [`Node`]s, sized for a given width. Looks follow
+//! react-ui's `components/*/*.scss`; a component without a builder here draws a
+//! visible `unsupported: <Name>` note instead of disappearing.
+
+use openui_lang::ast::Expr;
+use openui_lang::value::{js_number_string, Element, Value};
+use weaver_charts::{Chart, Theme};
+use weaver_layout::{Align, Insets, Justify, Style};
+
+use crate::node::{text_width, Anchor, Field, Hit, Look, Node};
+use crate::surface::Focus;
+use crate::theme::*;
+
+/// Springs behind streamed numbers: what to show now for a value heading to `target`.
+pub trait Numbers {
+    fn shown(&self, key: &str, target: f64) -> f64;
+}
+
+/// Numbers at their targets.
+pub struct Exact;
+
+impl Numbers for Exact {
+    fn shown(&self, _: &str, target: f64) -> f64 {
+        target
+    }
+}
+
+/// What the builder reads: the state store, interaction state, number springs.
+pub struct Builder<'a> {
+    pub store: &'a dyn Fn(&str) -> Value,
+    pub focus: &'a Focus,
+    pub tabs: &'a dyn Fn(&str) -> Option<String>,
+    pub numbers: &'a dyn Numbers,
+    /// Every number drawn this frame with its target, for the springs.
+    pub targets: Vec<(String, f64)>,
+}
+
+fn s<'e>(e: &'e Element, k: &str) -> Option<&'e str> {
+    match e.prop(k) {
+        Some(Value::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
+fn n(e: &Element, k: &str) -> Option<f64> {
+    match e.prop(k) {
+        Some(Value::Num(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn elems(v: Option<&Value>) -> Vec<&Element> {
+    match v {
+        Some(Value::Element(e)) => vec![e],
+        Some(Value::Arr(items)) => items.iter().flat_map(|i| elems(Some(i))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn nums(v: Option<&Value>) -> Vec<f64> {
+    match v {
+        Some(Value::Arr(items)) => items.iter().map(|i| if let Value::Num(n) = i { *n } else { 0.0 }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn strs(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Arr(items)) => items.iter().map(Value::to_js_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn pad(v: f64, h: f64) -> Insets {
+    Insets { top: v, right: h, bottom: v, left: h }
+}
+
+pub fn icon_svg(name: &str, size: f64, color: Color) -> Option<String> {
+    weaver_icons::get(name).map(|i| i.svg().size(size).color(color.css()).to_string())
+}
+
+fn icon(name: &str, size: f64, color: Color) -> Node {
+    let svg = icon_svg(name, size, color).unwrap_or_else(|| panic!("weaver-icons has no `{name}` icon"));
+    Node::svg(svg, size, size)
+}
+
+pub fn unsupported(what: &str, w: f64) -> Node {
+    Node::boxed(
+        Style::column().padding(pad(SPACE_S, SPACE_M)).align_self(Align::Start),
+        Some(DANGER.alpha(0.1)),
+        Some(DANGER.alpha(0.5)),
+        RADIUS_M,
+        vec![Node::text(&format!("unsupported: {what}"), LABEL_SM, TEXT_DANGER, w - 2.0 * SPACE_M)],
+    )
+}
+
+/// Lays `items` (already sized) into rows no wider than `w`.
+fn wrap_rows(items: Vec<Node>, w: f64, gap: f64) -> Node {
+    let mut rows: Vec<Vec<Node>> = vec![Vec::new()];
+    let mut used = 0.0;
+    for item in items {
+        let iw = item_width(&item);
+        let row = rows.last_mut().expect("starts with one row");
+        if !row.is_empty() && used + gap + iw > w {
+            rows.push(Vec::new());
+            used = 0.0;
+        }
+        let row = rows.last_mut().expect("just pushed");
+        used += if row.is_empty() { iw } else { gap + iw };
+        row.push(item);
+    }
+    let rows = rows
+        .into_iter()
+        .map(|mut r| {
+            r.iter_mut().for_each(|k| k.style = k.style.align_self(Align::Center));
+            Node::group(Style::row().gap(gap).align(Align::Center), r)
+        })
+        .collect();
+    Node::group(Style::column().gap(gap).align(Align::Start), rows)
+}
+
+fn item_width(n: &Node) -> f64 {
+    let mut tree = weaver_layout::LayoutTree::new();
+    fn ins(t: &mut weaver_layout::LayoutTree, n: &Node) -> weaver_layout::NodeId {
+        let id = t.leaf(n.style);
+        for c in &n.children {
+            let c = ins(t, c);
+            t.add_child(id, c);
+        }
+        id
+    }
+    let id = ins(&mut tree, n);
+    tree.measure(id, weaver_layout::Size::new(f64::INFINITY, f64::INFINITY)).width
+}
+
+/// `value` shown with the decimals of `like`.
+fn number_text(value: f64, like: f64) -> String {
+    let t = js_number_string(like);
+    let decimals = t.split_once('.').map_or(0, |(_, d)| d.len());
+    format!("{value:.decimals$}")
+}
+
+impl Builder<'_> {
+    fn shown(&mut self, key: String, target: f64) -> f64 {
+        let v = self.numbers.shown(&key, target);
+        self.targets.push((key, target));
+        v
+    }
+
+    /// Children of a container: elements, with bare strings as paragraphs.
+    fn children(&mut self, v: Option<&Value>, key: &str, w: f64, form: Option<&str>) -> Vec<Node> {
+        let items: Vec<&Value> = match v {
+            Some(Value::Arr(items)) => items.iter().collect(),
+            Some(other) => vec![other],
+            None => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for (i, item) in items.into_iter().enumerate() {
+            match item {
+                Value::Element(e) => out.push(self.element(e, &format!("{key}/{i}"), w, form)),
+                Value::Str(t) => out.push(Node::text(t, BODY, TEXT, w).keyed(format!("{key}/{i}"))),
+                Value::Arr(_) => out.extend(self.children(Some(item), &format!("{key}/{i}"), w, form)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn element(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
+        let key = format!("{key}:{}", e.type_name);
+        let node = match e.type_name.as_str() {
+            "Card" => self.card(e, &key, w, form),
+            "CardHeader" => card_header(e, w),
+            "TextContent" => text_content(e, w),
+            "Callout" => callout(e, w),
+            "Steps" => steps(e, w),
+            "Buttons" => self.buttons(e, w, form),
+            "Button" => button(e, form),
+            "Stack" => self.stack(e, &key, w, form),
+            "Table" => self.table(e, &key, w, form),
+            "Tabs" => self.tabs(e, &key, w, form),
+            "Form" => self.form(e, &key, w),
+            "FormControl" => self.form_control(e, &key, w, form),
+            "Input" | "TextArea" | "Select" | "CheckBoxGroup" | "RadioGroup" | "SwitchGroup" | "Slider" => {
+                self.field(e, &key, w, form)
+            }
+            "BarChart" | "LineChart" | "PieChart" => self.chart(e, &key, w),
+            "Image" => image(e, w),
+            "Separator" => separator(e, w),
+            "Tag" => tag(e),
+            "TagBlock" => wrap_rows(elems(e.prop("tags")).into_iter().map(tag).collect(), w, SPACE_XS),
+            "Icon" => match icon_svg(s(e, "name").unwrap_or(""), n(e, "size").unwrap_or(16.0), TEXT) {
+                Some(svg) => {
+                    let size = n(e, "size").unwrap_or(16.0);
+                    Node::svg(svg, size, size)
+                }
+                None => unsupported(&format!("Icon {:?}", s(e, "name").unwrap_or("")), w),
+            },
+            other => unsupported(other, w),
+        };
+        node.keyed(key)
+    }
+
+    fn card(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
+        let (fill, stroke, p) = match s(e, "variant") {
+            Some("sunk") => (Some(SUNK), None, SPACE_L),
+            Some("clear") => (None, None, 0.0),
+            _ => (Some(SURFACE), Some(BORDER), SPACE_L),
+        };
+        let kids = self.children(e.prop("children"), key, w - 2.0 * p, form);
+        Node::boxed(Style::column().width(w).padding(p).gap(SPACE_M), fill, stroke, RADIUS_3XL, kids)
+    }
+
+    fn buttons(&mut self, e: &Element, w: f64, form: Option<&str>) -> Node {
+        let items: Vec<Node> = elems(e.prop("buttons")).into_iter().map(|b| button(b, form)).collect();
+        match s(e, "direction") {
+            Some("column") => Node::group(Style::column().gap(SPACE_S).align(Align::Start), items),
+            _ => wrap_rows(items, w, SPACE_S),
+        }
+    }
+
+    fn stack(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
+        let gap = match s(e, "gap") {
+            Some("none") => 0.0,
+            Some("xs") => SPACE_2XS,
+            Some("s") => SPACE_S,
+            Some("l") => SPACE_L,
+            Some("xl") => SPACE_XL,
+            Some("2xl") => SPACE_2XL,
+            _ => SPACE_M,
+        };
+        let align = match s(e, "align") {
+            Some("start") | Some("baseline") => Align::Start,
+            Some("center") => Align::Center,
+            Some("end") => Align::End,
+            _ => Align::Stretch,
+        };
+        let justify = match s(e, "justify") {
+            Some("center") => Justify::Center,
+            Some("end") => Justify::End,
+            Some("between") => Justify::SpaceBetween,
+            Some("around") => Justify::SpaceAround,
+            Some("evenly") => Justify::SpaceEvenly,
+            _ => Justify::Start,
+        };
+        if s(e, "direction") != Some("row") {
+            let mut kids = self.children(e.prop("children"), key, w, form);
+            if align != Align::Stretch {
+                kids.iter_mut().for_each(|k| k.style = k.style.align_self(align));
+            }
+            return Node::group(Style::column().width(w).gap(gap).align(align).justify(justify), kids);
+        }
+        let count = match e.prop("children") {
+            Some(Value::Arr(items)) => items.len().max(1),
+            _ => 1,
+        };
+        if e.prop("wrap") == Some(&Value::Bool(true)) {
+            let kids = self.children(e.prop("children"), key, w, form);
+            return wrap_rows(kids, w, gap);
+        }
+        let share = (w - gap * (count as f64 - 1.0)) / count as f64;
+        let kids = self.children(e.prop("children"), key, share, form);
+        let align = if align == Align::Stretch { Align::Start } else { align };
+        Node::group(Style::row().width(w).gap(gap).align(align).justify(justify), kids)
+    }
+
+    fn table(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
+        let cols = elems(e.prop("columns"));
+        if cols.is_empty() {
+            return Node::group(Style::column(), Vec::new());
+        }
+        let cells: Vec<Vec<Value>> = cols
+            .iter()
+            .map(|c| match c.prop("data") {
+                Some(Value::Arr(v)) => v.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let rows = cells.iter().map(Vec::len).max().unwrap_or(0);
+        let natural: Vec<f64> = cols
+            .iter()
+            .zip(&cells)
+            .map(|(c, data)| {
+                let head = text_width(s(c, "label").unwrap_or(""), LABEL_SM_HEAVY);
+                data.iter().map(|v| text_width(&v.to_js_string(), LABEL_SM)).fold(head, f64::max) + 2.0 * SPACE_M
+            })
+            .collect();
+        let total: f64 = natural.iter().sum();
+        let widths: Vec<f64> = if total <= w {
+            let extra = (w - total) / natural.len() as f64;
+            natural.iter().map(|n| n + extra).collect()
+        } else {
+            natural.iter().map(|n| n * w / total).collect()
+        };
+        let cell = |content: Node, cw: f64| Node::group(Style::column().width(cw).padding(pad(SPACE_S, SPACE_M)), vec![content]);
+        let head: Vec<Node> = cols
+            .iter()
+            .zip(&widths)
+            .map(|(c, &cw)| cell(Node::text(s(c, "label").unwrap_or(""), LABEL_SM_HEAVY, TEXT_SECONDARY, cw - 2.0 * SPACE_M), cw))
+            .collect();
+        let mut lines = vec![Node::boxed(Style::row().width(w), Some(SUNK), None, 0.0, head)];
+        for r in 0..rows {
+            lines.push(Node::boxed(Style::new().size(w, 1.0), Some(BORDER), None, 0.0, Vec::new()));
+            let row: Vec<Node> = cols
+                .iter()
+                .zip(&cells)
+                .zip(&widths)
+                .enumerate()
+                .map(|(ci, ((_, data), &cw))| {
+                    let inner = cw - 2.0 * SPACE_M;
+                    let content = match data.get(r) {
+                        Some(Value::Num(v)) => {
+                            let shown = self.shown(format!("{key}/{r}/{ci}"), *v);
+                            Node::text(&number_text(shown, *v), LABEL_SM, TEXT, inner)
+                        }
+                        Some(Value::Element(el)) => self.element(el, &format!("{key}/{r}/{ci}"), inner, form),
+                        Some(v) if !v.is_null() => Node::text(&v.to_js_string(), LABEL_SM, TEXT, inner),
+                        _ => Node::label("", LABEL_SM, TEXT),
+                    };
+                    cell(content, cw)
+                })
+                .collect();
+            lines.push(Node::group(Style::row().width(w), row).keyed(format!("{key}/row{r}")));
+        }
+        Node::boxed(Style::column().width(w), None, Some(BORDER), RADIUS_L, lines)
+    }
+
+    fn tabs(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
+        let items = elems(e.prop("items"));
+        let Some(first) = items.first() else {
+            return Node::group(Style::column(), Vec::new());
+        };
+        let selected = (self.tabs)(key).unwrap_or_else(|| s(first, "value").unwrap_or("").to_string());
+        let triggers: Vec<Node> = items
+            .iter()
+            .map(|t| {
+                let value = s(t, "value").unwrap_or("");
+                let on = value == selected;
+                let (fill, color) = if on { (Some(ELEVATED), TEXT) } else { (None, TEXT_SECONDARY) };
+                Node::boxed(
+                    Style::row().padding(pad(SPACE_XS, SPACE_M)),
+                    fill,
+                    None,
+                    RADIUS_M,
+                    vec![Node::label(s(t, "trigger").unwrap_or(value), LABEL_SM_HEAVY, color)],
+                )
+                .hit(Hit::Tab { tabs: key.to_string(), value: value.to_string() })
+            })
+            .collect();
+        let bar = Node::boxed(
+            Style::row().padding(SPACE_2XS).gap(SPACE_2XS).align_self(Align::Start),
+            Some(SUNK),
+            None,
+            RADIUS_L,
+            triggers,
+        );
+        let mut kids = vec![bar];
+        if let Some(t) = items.iter().find(|t| s(t, "value") == Some(selected.as_str())) {
+            let content = self.children(t.prop("content"), &format!("{key}/{selected}"), w, form);
+            kids.push(Node::group(Style::column().width(w).gap(SPACE_M), content).keyed(format!("{key}/{selected}")));
+        }
+        Node::group(Style::column().width(w).gap(SPACE_M), kids)
+    }
+
+    fn form(&mut self, e: &Element, key: &str, w: f64) -> Node {
+        let name = s(e, "name").unwrap_or("");
+        let mut kids = self.children(e.prop("fields"), &format!("{key}/f"), w, Some(name));
+        if let Some(Value::Element(b)) = e.prop("buttons") {
+            kids.push(self.element(b, &format!("{key}/b"), w, Some(name)));
+        }
+        Node::group(Style::column().width(w).gap(SPACE_L), kids)
+    }
+
+    fn form_control(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
+        let mut kids = vec![Node::text(s(e, "label").unwrap_or(""), LABEL_SM_HEAVY, TEXT, w)];
+        if let Some(Value::Element(input)) = e.prop("input") {
+            kids.push(self.element(input, key, w, form));
+        }
+        if let Some(hint) = s(e, "hint") {
+            kids.push(Node::text(hint, LABEL_XS, TEXT_SECONDARY, w));
+        }
+        Node::group(Style::column().width(w).gap(SPACE_XS), kids)
+    }
+
+    /// The field's store identity and current value (bound state, the value written
+    /// under its form, or its literal/default).
+    fn field_value(&self, e: &Element, form: Option<&str>) -> Result<(Field, Value), String> {
+        let name = s(e, "name").unwrap_or("").to_string();
+        let component = crate::library::component(&e.type_name).expect("dispatched on a known field").name;
+        let binding = match e.prop("value") {
+            Some(Value::Binding(b)) if b.expr == Expr::State("$value".into()) => Some(b.target.clone()),
+            Some(Value::Binding(b)) => return Err(format!("{} with a computed binding on {}", e.type_name, b.target)),
+            _ => None,
+        };
+        let field = Field { form: form.map(str::to_string), name: name.clone(), component, binding };
+        let stored = match (&field.binding, form) {
+            (Some(target), _) => (self.store)(target),
+            (None, Some(form)) => (self.store)(form).get(&name).and_then(|f| f.get("value")).cloned().unwrap_or(Value::Null),
+            (None, None) => (self.store)(&name).get("value").cloned().unwrap_or(Value::Null),
+        };
+        let value = match (stored, e.prop("value")) {
+            (Value::Null, Some(v)) if !matches!(v, Value::Binding(_)) => v.clone(),
+            (Value::Null, _) => match e.type_name.as_str() {
+                "RadioGroup" => e.prop("defaultValue").cloned().unwrap_or(Value::Null),
+                "Slider" => e.prop("defaultValue").cloned().unwrap_or(Value::Arr(vec![Value::Num(n(e, "min").unwrap_or(0.0))])),
+                _ => Value::Null,
+            },
+            (v, _) => v,
+        };
+        Ok((field, value))
+    }
+
+    fn field(&mut self, e: &Element, key: &str, w: f64, form: Option<&str>) -> Node {
+        let (field, value) = match self.field_value(e, form) {
+            Ok(fv) => fv,
+            Err(what) => return unsupported(&what, w),
+        };
+        let editing = matches!(self.focus, Focus::Editing { field: f } if *f == field);
+        match e.type_name.as_str() {
+            "Input" => text_field(e, field, &value, editing, w, 1),
+            "TextArea" => text_field(e, field, &value, editing, w, n(e, "rows").unwrap_or(3.0).max(1.0) as usize),
+            "Select" => {
+                let open = matches!(self.focus, Focus::Choosing { field: f } if *f == field);
+                select(e, field, &value, open, w)
+            }
+            "CheckBoxGroup" | "SwitchGroup" => toggles(e, field, &value, key, w),
+            "RadioGroup" => radios(e, field, &value, w),
+            "Slider" => slider(e, field, &value, key, w),
+            other => unreachable!("{other} is not a field"),
+        }
+    }
+
+    fn chart(&mut self, e: &Element, key: &str, w: f64) -> Node {
+        let labels = strs(e.prop("labels"));
+        let theme = Theme {
+            background: None,
+            grid: BORDER.css(),
+            axis: BORDER_INTERACTIVE.css(),
+            label: TEXT_SECONDARY.css(),
+            track: ELEVATED.css(),
+            value: TEXT.css(),
+            series: CHART.iter().map(|c| c.css()).collect(),
+            font: crate::text::FAMILY.to_string(),
+        };
+        let (chart, h) = if e.type_name == "PieChart" {
+            let h = w.min(220.0);
+            let mut chart = Chart::donut().size(w, h);
+            for (i, (label, v)) in labels.iter().zip(nums(e.prop("values"))).enumerate() {
+                chart = chart.slice(label.clone(), self.shown(format!("{key}/{i}"), v));
+            }
+            (chart, h)
+        } else {
+            let h = n(e, "height").unwrap_or(200.0);
+            let mut chart = match e.type_name.as_str() {
+                "BarChart" => Chart::bar().stacked(s(e, "variant") == Some("stacked")),
+                _ => Chart::line().smooth(s(e, "variant") == Some("natural")),
+            }
+            .size(w, h)
+            .labels(labels);
+            let series = elems(e.prop("series"));
+            for (si, sr) in series.iter().enumerate() {
+                let values: Vec<f64> = nums(sr.prop("values"))
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| self.shown(format!("{key}/{si}/{i}"), v))
+                    .collect();
+                chart = chart.series(s(sr, "category").unwrap_or("").to_string(), values);
+            }
+            (chart.legend(series.len() > 1), h)
+        };
+        let mut kids = vec![Node::svg(chart.to_svg_with(&theme), w, h)];
+        let axes: Vec<&str> = [s(e, "xLabel"), s(e, "yLabel")].into_iter().flatten().collect();
+        if !axes.is_empty() {
+            kids.push(Node::text(&axes.join(" · "), LABEL_XS, TEXT_SECONDARY, w));
+        }
+        Node::group(Style::column().width(w).gap(SPACE_XS), kids)
+    }
+}
+
+fn card_header(e: &Element, w: f64) -> Node {
+    let mut kids = Vec::new();
+    if let Some(t) = s(e, "title") {
+        kids.push(Node::text(t, HEADING_SM, TEXT, w));
+    }
+    if let Some(t) = s(e, "subtitle") {
+        kids.push(Node::text(t, BODY_SM, TEXT_SECONDARY, w));
+    }
+    Node::group(Style::column().gap(SPACE_3XS), kids)
+}
+
+fn text_content(e: &Element, w: f64) -> Node {
+    let ty = match s(e, "size") {
+        Some("small") => BODY_SM,
+        Some("small-heavy") => BODY_SM_HEAVY,
+        Some("large") => BODY_LG,
+        Some("large-heavy") => BODY_LG_HEAVY,
+        _ => BODY,
+    };
+    Node::text(s(e, "text").unwrap_or(""), ty, TEXT, w)
+}
+
+fn callout(e: &Element, w: f64) -> Node {
+    let (fill, stroke, ink, glyph) = match s(e, "variant") {
+        Some("warning") => (ALERT.alpha(0.1), ALERT.alpha(0.25), TEXT_ALERT, "triangle-alert"),
+        Some("error") => (DANGER.alpha(0.1), DANGER.alpha(0.25), TEXT_DANGER, "circle-x"),
+        Some("success") => (SUCCESS.alpha(0.1), SUCCESS.alpha(0.25), TEXT_SUCCESS, "circle-check"),
+        Some("neutral") => (SUNK, BORDER, TEXT, "info"),
+        _ => (ACCENT.alpha(0.1), ACCENT.alpha(0.25), TEXT_INFO, "info"),
+    };
+    let inner = w - 2.0 * SPACE_M - 16.0 - SPACE_S;
+    let mut words = Vec::new();
+    if let Some(t) = s(e, "title") {
+        words.push(Node::text(t, LABEL_SM_HEAVY, ink, inner));
+    }
+    if let Some(t) = s(e, "description") {
+        words.push(Node::text(t, BODY_SM, TEXT_SECONDARY, inner));
+    }
+    let glyph = Node::group(Style::row().height(LABEL_SM.line()).align(Align::Center), vec![icon(glyph, 16.0, ink)]);
+    Node::boxed(
+        Style::row().width(w).padding(SPACE_M).gap(SPACE_S).align(Align::Start),
+        Some(fill),
+        Some(stroke),
+        RADIUS_L,
+        vec![glyph, Node::group(Style::column().gap(SPACE_3XS), words)],
+    )
+}
+
+fn steps(e: &Element, w: f64) -> Node {
+    let inner = w - 24.0 - SPACE_M;
+    let items = elems(e.prop("items"))
+        .into_iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let mut number = Node::label(&(i + 1).to_string(), LABEL_XS, TEXT);
+            if let Look::Text { anchor, .. } = &mut number.look {
+                *anchor = Anchor::Middle;
+            }
+            let badge = Node::boxed(Style::row().size(24.0, 24.0).center(), Some(ELEVATED), None, RADIUS_FULL, vec![number]);
+            let mut words = Vec::new();
+            if let Some(t) = s(it, "title") {
+                words.push(Node::text(t, BODY_SM_HEAVY, TEXT, inner));
+            }
+            if let Some(t) = s(it, "details") {
+                words.push(Node::text(t, BODY_SM, TEXT_SECONDARY, inner));
+            }
+            Node::group(Style::row().gap(SPACE_M).align(Align::Start), vec![badge, Node::group(Style::column(), words)])
+        })
+        .collect();
+    Node::group(Style::column().gap(SPACE_M), items)
+}
+
+fn button(b: &Element, form: Option<&str>) -> Node {
+    let label = s(b, "label").unwrap_or("");
+    let destructive = s(b, "type") == Some("destructive");
+    let (h, px) = match s(b, "size") {
+        Some("extra-small") => (24.0, SPACE_S),
+        Some("small") => (32.0, SPACE_M),
+        Some("large") => (40.0, SPACE_L),
+        _ => (36.0, SPACE_M),
+    };
+    let (fill, stroke, ink) = match (s(b, "variant"), destructive) {
+        (Some("secondary"), false) => (Some(ELEVATED), Some(BORDER_INTERACTIVE), TEXT),
+        (Some("secondary"), true) => (Some(ELEVATED), Some(BORDER_INTERACTIVE), TEXT_DANGER),
+        (Some("tertiary"), false) => (None, None, TEXT),
+        (Some("tertiary"), true) => (None, None, TEXT_DANGER),
+        (_, false) => (Some(ACCENT), None, ON_ACCENT),
+        (_, true) => (Some(DANGER), None, ON_ACCENT),
+    };
+    let text = Node::label(label, LABEL_SM_HEAVY, ink);
+    let w = text_width(label, LABEL_SM_HEAVY).ceil() + 2.0 * px;
+    Node::boxed(Style::row().size(w, h).center().align_self(Align::Start), fill, stroke, RADIUS_M, vec![text]).hit(Hit::Button {
+        label: label.to_string(),
+        action: b.prop("action").cloned().unwrap_or(Value::Null),
+        form: form.map(str::to_string),
+    })
+}
+
+fn field_box(w: f64, h: f64, focused: bool, kids: Vec<Node>, style: Style) -> Node {
+    let stroke = if focused { ACCENT } else { BORDER_INTERACTIVE };
+    Node::boxed(style.size(w, h).padding(pad(0.0, SPACE_M)), Some(SUNK), Some(stroke), RADIUS_M, kids)
+}
+
+fn text_field(e: &Element, field: Field, value: &Value, editing: bool, w: f64, rows: usize) -> Node {
+    let inner = w - 2.0 * SPACE_M;
+    let raw = if value.is_null() { String::new() } else { value.to_js_string() };
+    let shown = if s(e, "type") == Some("password") { "•".repeat(raw.chars().count()) } else { raw };
+    let (text, color) = if shown.is_empty() { (s(e, "placeholder").unwrap_or("").to_string(), TEXT_DISABLED) } else { (shown, TEXT) };
+    let caret = || Node::boxed(Style::new().size(1.5, 18.0), Some(TEXT), None, 0.0, Vec::new());
+    if rows == 1 {
+        // A long value scrolls: keep the tail that fits, as a focused input does.
+        let mut tail = text.clone();
+        while text_width(&tail, LABEL_SM) > inner - 4.0 && !tail.is_empty() {
+            tail.remove(0);
+        }
+        let mut kids = vec![];
+        if editing && color == TEXT_DISABLED {
+            kids.push(caret());
+        }
+        kids.push(Node::label(&tail, LABEL_SM, color));
+        if editing && color == TEXT {
+            kids.push(caret());
+        }
+        return field_box(w, 40.0, editing, kids, Style::row().align(Align::Center).gap(1.0)).hit(Hit::Edit(field));
+    }
+    let h = rows as f64 * BODY_SM.line() + 2.0 * SPACE_S;
+    let mut kids = vec![Node::text(&text, BODY_SM, color, inner)];
+    if editing {
+        kids.push(caret());
+    }
+    field_box(w, h, editing, kids, Style::column().padding(pad(SPACE_S, SPACE_M)))
+        .hit(Hit::Edit(field))
+}
+
+fn select(e: &Element, field: Field, value: &Value, open: bool, w: f64) -> Node {
+    let items = elems(e.prop("items"));
+    let current = value.as_str().unwrap_or("");
+    let label = items.iter().find(|i| s(i, "value") == Some(current)).and_then(|i| s(i, "label"));
+    let (text, color) = match label {
+        Some(l) => (l, TEXT),
+        None => (s(e, "placeholder").unwrap_or("Select"), TEXT_DISABLED),
+    };
+    let trigger = field_box(
+        w,
+        40.0,
+        open,
+        vec![Node::label(text, LABEL_SM, color), icon("chevron-down", 16.0, TEXT_SECONDARY)],
+        Style::row().align(Align::Center).justify(Justify::SpaceBetween),
+    )
+    .hit(Hit::OpenSelect(field.clone()));
+    if !open {
+        return trigger;
+    }
+    let options = items
+        .iter()
+        .map(|i| {
+            let v = s(i, "value").unwrap_or("");
+            let on = v == current;
+            let mut row = vec![Node::label(s(i, "label").unwrap_or(v), LABEL_SM, TEXT)];
+            if on {
+                row.push(icon("check", 16.0, TEXT));
+            }
+            Node::boxed(
+                Style::row().size(w - 2.0 * SPACE_2XS, 32.0).padding(pad(0.0, SPACE_S)).align(Align::Center).justify(Justify::SpaceBetween),
+                on.then_some(ELEVATED),
+                None,
+                RADIUS_S,
+                row,
+            )
+            .hit(Hit::Choose { field: field.clone(), value: v.to_string() })
+        })
+        .collect();
+    let list = Node::boxed(Style::column().width(w).padding(SPACE_2XS), Some(POPOVER), Some(BORDER_INTERACTIVE), RADIUS_M, options);
+    Node::group(Style::column().gap(SPACE_2XS), vec![trigger, list])
+}
+
+fn item_words(label: Option<&str>, description: Option<&str>, w: f64) -> Node {
+    let mut words = Vec::new();
+    if let Some(l) = label {
+        words.push(Node::text(l, LABEL_SM_HEAVY, TEXT, w));
+    }
+    if let Some(d) = description.filter(|d| !d.is_empty()) {
+        words.push(Node::text(d, LABEL_XS, TEXT_SECONDARY, w));
+    }
+    Node::group(Style::column().gap(SPACE_3XS).grow(1.0), words)
+}
+
+fn toggles(e: &Element, field: Field, value: &Value, key: &str, w: f64) -> Node {
+    let switch = e.type_name == "SwitchGroup";
+    let rows = elems(e.prop("items"))
+        .into_iter()
+        .map(|it| {
+            let name = s(it, "name").unwrap_or("");
+            let on = match value.get(name) {
+                Some(v) => v.truthy(),
+                None => it.prop("defaultChecked").is_some_and(Value::truthy),
+            };
+            let control = if switch {
+                let knob = Node::boxed(Style::new().size(14.0, 14.0), Some(ON_ACCENT), None, RADIUS_FULL, Vec::new())
+                    .keyed(format!("{key}/{name}/knob"));
+                let (fill, stroke, justify) = if on { (ACCENT, None, Justify::End) } else { (ELEVATED, Some(BORDER_INTERACTIVE), Justify::Start) };
+                Node::boxed(Style::row().size(32.0, 18.0).padding(2.0).align(Align::Center).justify(justify), Some(fill), stroke, RADIUS_FULL, vec![knob])
+            } else if on {
+                Node::boxed(Style::row().size(16.0, 16.0).center(), Some(ACCENT), None, RADIUS_S, vec![icon("check", 12.0, ON_ACCENT)])
+            } else {
+                Node::boxed(Style::new().size(16.0, 16.0), Some(SUNK), Some(BORDER_INTERACTIVE), RADIUS_S, Vec::new())
+            };
+            let control = Node::group(Style::row().height(LABEL_SM.line()).align(Align::Center), vec![control]);
+            let words = item_words(s(it, "label"), s(it, "description"), w - 40.0);
+            let kids = if switch { vec![words, control] } else { vec![control, words] };
+            Node::group(Style::row().width(w).gap(SPACE_S).align(Align::Start), kids)
+                .hit(Hit::Toggle { field: field.clone(), item: name.to_string() })
+        })
+        .collect();
+    Node::group(Style::column().gap(SPACE_M), rows)
+}
+
+fn radios(e: &Element, field: Field, value: &Value, w: f64) -> Node {
+    let current = value.as_str().unwrap_or("");
+    let rows = elems(e.prop("items"))
+        .into_iter()
+        .map(|it| {
+            let v = s(it, "value").unwrap_or("");
+            let dot = if v == current {
+                Node::boxed(Style::row().size(16.0, 16.0).center(), Some(ACCENT), None, RADIUS_FULL, vec![Node::boxed(
+                    Style::new().size(6.0, 6.0),
+                    Some(ON_ACCENT),
+                    None,
+                    RADIUS_FULL,
+                    Vec::new(),
+                )])
+            } else {
+                Node::boxed(Style::new().size(16.0, 16.0), Some(SUNK), Some(BORDER_INTERACTIVE), RADIUS_FULL, Vec::new())
+            };
+            let dot = Node::group(Style::row().height(LABEL_SM.line()).align(Align::Center), vec![dot]);
+            Node::group(Style::row().width(w).gap(SPACE_S).align(Align::Start), vec![dot, item_words(s(it, "label"), s(it, "description"), w - 24.0)])
+                .hit(Hit::Choose { field: field.clone(), value: v.to_string() })
+        })
+        .collect();
+    Node::group(Style::column().gap(SPACE_M), rows)
+}
+
+pub const KNOB: f64 = 16.0;
+
+fn slider(e: &Element, field: Field, value: &Value, key: &str, w: f64) -> Node {
+    let (min, max) = (n(e, "min").unwrap_or(0.0), n(e, "max").unwrap_or(100.0));
+    let v = match value {
+        Value::Arr(vs) => vs.first().map_or(min, Value::to_number),
+        other => other.to_number(),
+    };
+    let frac = if max > min { ((v - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
+    let travel = w - KNOB;
+    let bar = |width: f64, fill: Color| Node::boxed(Style::new().size(width.max(0.0), 4.0), Some(fill), None, RADIUS_FULL, Vec::new());
+    let knob = Node::boxed(Style::new().size(KNOB, KNOB), Some(ON_ACCENT), Some(ACCENT), RADIUS_FULL, Vec::new()).keyed(format!("{key}/knob"));
+    let track = Node::group(
+        Style::row().size(w, 20.0).align(Align::Center),
+        vec![bar(frac * travel, ACCENT), knob, bar((1.0 - frac) * travel, ELEVATED)],
+    )
+    .hit(Hit::Slide { field, min, max, step: n(e, "step").unwrap_or(1.0) });
+    let head = Node::group(
+        Style::row().width(w).justify(Justify::SpaceBetween),
+        vec![Node::label(s(e, "label").unwrap_or(""), LABEL_SM_HEAVY, TEXT), Node::label(&js_number_string(v), LABEL_SM, TEXT_SECONDARY)],
+    );
+    Node::group(Style::column().width(w).gap(SPACE_S), vec![head, track])
+}
+
+fn image(e: &Element, w: f64) -> Node {
+    let h = (w * 9.0 / 16.0).min(240.0);
+    let caption = Node::text(s(e, "alt").unwrap_or(""), LABEL_XS, TEXT_SECONDARY, w - 2.0 * SPACE_M);
+    Node::boxed(
+        Style::column().size(w, h).center().gap(SPACE_XS).padding(SPACE_M),
+        Some(SUNK),
+        Some(BORDER),
+        RADIUS_L,
+        vec![icon("image", 24.0, TEXT_SECONDARY), caption],
+    )
+}
+
+fn separator(e: &Element, w: f64) -> Node {
+    let style = match s(e, "orientation") {
+        Some("vertical") => Style::new().size(1.0, 24.0).align_self(Align::Stretch),
+        _ => Style::new().size(w, 1.0),
+    };
+    Node::boxed(style, Some(BORDER), None, 0.0, Vec::new())
+}
+
+fn tag(e: &Element) -> Node {
+    let (fill, ink) = match s(e, "variant") {
+        Some("info") => (ACCENT.alpha(0.15), TEXT_INFO),
+        Some("success") => (SUCCESS.alpha(0.15), TEXT_SUCCESS),
+        Some("warning") => (ALERT.alpha(0.15), TEXT_ALERT),
+        Some("danger") => (DANGER.alpha(0.15), TEXT_DANGER),
+        _ => (ELEVATED, TEXT_SECONDARY),
+    };
+    let (h, ty) = match s(e, "size") {
+        Some("sm") => (20.0, LABEL_XS),
+        Some("lg") => (28.0, LABEL_SM_HEAVY),
+        _ => (24.0, LABEL_XS),
+    };
+    let mut kids = Vec::new();
+    if let Some(Value::Element(i)) = e.prop("icon") {
+        let name = s(i, "name").unwrap_or("");
+        match icon_svg(name, 12.0, ink) {
+            Some(svg) => kids.push(Node::svg(svg, 12.0, 12.0)),
+            None => return unsupported(&format!("Icon {name:?}"), 240.0),
+        }
+    }
+    kids.push(Node::label(s(e, "text").unwrap_or(""), ty, ink));
+    Node::boxed(
+        Style::row().height(h).padding(pad(0.0, SPACE_S)).gap(SPACE_2XS).align(Align::Center).align_self(Align::Start),
+        Some(fill),
+        None,
+        RADIUS_S,
+        kids,
+    )
+}
