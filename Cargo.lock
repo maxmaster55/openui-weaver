@@ -1477,57 +1477,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "weave-geometry"
-version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weave-motion#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
-dependencies = [
- "weaver-motion",
-]
-
-[[package]]
-name = "weave-scene"
-version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weave-motion#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
-dependencies = [
- "weave-geometry",
- "weaver-motion",
-]
-
-[[package]]
-name = "weaver-charts"
-version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weaver-charts#433d4fcf38c2b6d8ce566df641a8d2f5cea2655e"
-dependencies = [
- "weaver-motion",
-]
-
-[[package]]
-name = "weaver-genui"
-version = "0.2.0"
-source = "git+https://github.com/maxmaster55/weaver_ui#40b975c1f6fde1abebd63d7fd513e02233b1e8a7"
-dependencies = [
- "weave-geometry",
- "weave-scene",
- "weaver-charts",
- "weaver-icons",
- "weaver-layout",
- "weaver-motion",
-]
-
-[[package]]
-name = "weaver-icons"
-version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weaver-icons#841ef1aefe275b92144481496b0f34a0b985709b"
-
-[[package]]
-name = "weaver-layout"
-version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weaver-layout#f4b341eb2a0421176962237cbd522ee484a8677e"
-dependencies = [
- "weaver-motion",
-]
-
-[[package]]
 name = "weaver-motion"
 version = "0.1.0"
 source = "git+https://github.com/maxmaster55/weave-motion#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
@@ -1538,14 +1487,15 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
+ "openui-lang",
  "resvg",
  "rustix",
  "serde_json",
+ "skrifa",
  "tiny-skia",
  "ureq",
  "wayland-client",
  "wayland-protocols-wlr",
- "weaver-genui",
  "weaver-motion",
  "x11rb",
  "xkbcommon-dl",
