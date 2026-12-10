@@ -340,7 +340,15 @@ fn member(base: Value, field: &str) -> Value {
     match base {
         Value::Arr(items) if field == "length" => Value::Num(items.len() as f64),
         // A field of a list plucks that field from every row.
-        Value::Arr(items) => Value::Arr(items.iter().map(|i| i.get(field).cloned().unwrap_or(Value::Null)).collect()),
+        Value::Arr(items) => Value::Arr(items.iter().map(|i| property(i, field)).collect()),
+        other => property(&other, field),
+    }
+}
+
+/// JS property access: digit fields index lists, `length` measures strings.
+fn property(base: &Value, field: &str) -> Value {
+    match base {
+        Value::Arr(items) => field.parse::<usize>().ok().and_then(|i| items.get(i)).cloned().unwrap_or(Value::Null),
         Value::Str(s) if field == "length" => Value::Num(s.encode_utf16().count() as f64),
         other => other.get(field).cloned().unwrap_or(Value::Null),
     }
