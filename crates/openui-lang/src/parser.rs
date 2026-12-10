@@ -268,6 +268,15 @@ fn build(stmts: &[Statement], library: &Library, incomplete: bool, count: usize)
         }
     }
 
+    // The store declares every `$name` a program reads, even without a declaration.
+    for s in stmts {
+        for name in s.expr.state_refs() {
+            if !state.iter().any(|(k, _)| *k == name) {
+                state.push((name, Value::Null));
+            }
+        }
+    }
+
     m.current = entry.map(|(s, _)| s.id.clone());
     let root_name = library.root.clone();
     let no_root = match entry {
