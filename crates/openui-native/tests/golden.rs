@@ -7,8 +7,6 @@ use openui_lang::parser::parse;
 use openui_native::{library, NoTools, Surface};
 
 const WIDTH: f64 = 480.0;
-/// OpenUI's dark page background (`--openui-background`).
-pub const PAGE: &str = "#0a0a0a";
 
 fn render(src: &str) -> tiny_skia::Pixmap {
     let result = parse(src, library());
@@ -16,6 +14,7 @@ fn render(src: &str) -> tiny_skia::Pixmap {
     assert!(issues.is_empty(), "case does not parse cleanly: {issues:?}");
     let s = Surface::new(library(), result, WIDTH, Box::new(NoTools), false).expect("Inter is installed");
     let mut pm = tiny_skia::Pixmap::new(WIDTH as u32 + 32, s.height().ceil() as u32 + 32).expect("non-empty");
+    // OpenUI's dark page background (`--openui-background`, #0a0a0a).
     pm.fill(tiny_skia::Color::from_rgba8(10, 10, 10, 255));
     let frame = s.frame(None).expect("renders");
     pm.draw_pixmap(16, 16, frame.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);

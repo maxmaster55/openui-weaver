@@ -161,8 +161,8 @@ impl Placed {
     pub fn svg(&self, motion: &dyn MotionView) -> String {
         let mut s = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"#,
-            w = self.size.width.ceil(),
-            h = self.size.height.ceil(),
+            w = self.size.width.ceil().max(1.0),
+            h = self.size.height.ceil().max(1.0),
         );
         let mut i = 0;
         paint(&self.root, &self.rects, &mut i, (0.0, 0.0), motion, &mut s);

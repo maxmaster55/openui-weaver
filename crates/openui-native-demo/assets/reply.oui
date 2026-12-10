@@ -1,0 +1,11 @@
+root = Stack([summary, tabs, form], "column", "l")
+summary = Card([header, intro, tags, metrics])
+header = CardHeader("Store health", "Last 7 days, all regions")
+intro = TextContent("Orders recovered after Tuesday's outage. EMEA leads growth; APAC is soft.")
+tags = TagBlock([Tag("Healthy", Icon("circle-check"), "md", "success"), Tag("1 incident", null, "md", "warning"), Tag("v2.14", null, "sm")])
+metrics = Table([Col("Region", ["EMEA", "Americas", "APAC"]), Col("Orders", [18420, 15210, 6930], "number"), Col("Growth %", [12.5, 4.2, -1.8], "number")])
+tabs = Tabs([TabItem("orders", "Orders", [orders]), TabItem("latency", "Latency", [latency])])
+orders = BarChart(["Mon", "Tue", "Wed", "Thu", "Fri"], [Series("This week", [42, 18, 51, 58, 63]), Series("Last week", [40, 44, 47, 50, 55])], "grouped")
+latency = LineChart(["Mon", "Tue", "Wed", "Thu", "Fri"], [Series("p95 ms", [120, 340, 140, 101, 95])], "natural")
+$note = ""
+form = Card([CardHeader("Ask a follow-up"), Form("followup", Buttons([Button("Send", Action([@ToAssistant("Follow-up: " + $note)])), Button("Dismiss", null, "tertiary")]), [FormControl("Question", Input("note", "Why was Tuesday down?", "text", null, $note)), FormControl("Notify", SwitchGroup("notify", [SwitchItem("Email me the answer", "", "email", true)]))])])

@@ -1,0 +1,16 @@
+[package]
+name = "openui-native-demo"
+version = "0.1.0"
+edition = "2021"
+description = "Streams a bundled OpenUI reply into a native window (X11 + Wayland), or renders it headless to a GIF."
+
+[dependencies]
+openui-lang = { path = "../openui-lang" }
+openui-native = { path = "../openui-native" }
+tiny-skia = "0.12"
+gif = "0.14"
+winit = "0.30"
+softbuffer = "0.4"
+
+[lints]
+workspace = true
