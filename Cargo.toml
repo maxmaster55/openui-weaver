@@ -18,6 +18,5 @@ dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 
-# The Weaver crates depend on weave-motion by git; build them all against the sibling checkout.
-[patch."https://github.com/maxmaster55/weave-motion"]
-weaver-motion = { path = "../weave-motion/crates/weaver-motion" }
+[profile.release]
+strip = true

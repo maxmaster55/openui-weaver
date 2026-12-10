@@ -84,7 +84,6 @@ impl Type {
 }
 
 pub const BODY: Type = Type(16.0, 1.5, Weight::Regular);
-pub const BODY_HEAVY: Type = Type(16.0, 1.5, Weight::Medium);
 pub const BODY_SM: Type = Type(14.0, 1.5, Weight::Regular);
 pub const BODY_SM_HEAVY: Type = Type(14.0, 1.5, Weight::Medium);
 pub const BODY_LG: Type = Type(18.0, 1.5, Weight::Regular);
