@@ -47,6 +47,7 @@ const EXPECTED_PASS: &[&str] = &[
     "evaluation/004-duplicate-later-wins",
     "evaluation/005-op-coerce-values",
     "evaluation/006-member-pluck-and-null",
+    "evaluation/008-builtin-sort-locale",
     "evaluation/010-function-registered",
     "evaluation/011-function-null-required-arg",
     "evaluation/012-kind-query-dollar-name",
