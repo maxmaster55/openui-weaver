@@ -67,10 +67,29 @@ pub struct Issue {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct QueryStatement {
+pub struct ToolStatement {
     pub id: String,
-    /// The third `Query` argument: the data shown before the query has run.
-    pub defaults: Option<Expr>,
+    /// `Query(tool, args, defaults)` / `Mutation(tool, args)` arguments, references resolved.
+    pub args: Vec<Expr>,
+}
+
+impl ToolStatement {
+    /// The tool name; fails loudly when it is not a string literal.
+    pub fn tool(&self) -> &str {
+        match self.args.first() {
+            Some(Expr::Str(name)) => name,
+            other => panic!("`{}` names its tool with {other:?}, not a string", self.id),
+        }
+    }
+
+    pub fn tool_args(&self) -> Option<&Expr> {
+        self.args.get(1)
+    }
+
+    /// The data a query shows before it has run.
+    pub fn defaults(&self) -> Option<&Expr> {
+        self.args.get(2)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -84,8 +103,8 @@ pub struct ParseResult {
     pub statement_count: usize,
     pub errors: Vec<Issue>,
     pub state: Vec<(String, Value)>,
-    pub queries: Vec<QueryStatement>,
-    pub mutations: Vec<String>,
+    pub queries: Vec<ToolStatement>,
+    pub mutations: Vec<ToolStatement>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,14 +274,14 @@ fn build(stmts: &[Statement], library: &Library, incomplete: bool, count: usize)
                 let Expr::Call { args, .. } = &s.expr else {
                     unreachable!("classified as a reserved call")
                 };
-                let args: Vec<Expr> = args.iter().map(|a| m.expr(a, &[])).collect();
+                let stmt = ToolStatement {
+                    id: s.id.clone(),
+                    args: args.iter().map(|a| m.expr(a, &[])).collect(),
+                };
                 if s.kind == Kind::Query {
-                    queries.push(QueryStatement {
-                        id: s.id.clone(),
-                        defaults: args.get(2).cloned(),
-                    });
+                    queries.push(stmt);
                 } else {
-                    mutations.push(s.id.clone());
+                    mutations.push(stmt);
                 }
             }
         }

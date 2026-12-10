@@ -29,16 +29,11 @@ impl<'a> Env<'a> {
             functions,
         };
         for q in &result.queries {
-            let data = q.defaults.as_ref().map_or(Value::Null, |d| env.eval(d));
+            let data = q.defaults().map_or(Value::Null, |d| env.eval(d));
             env.refs.push((q.id.clone(), data));
         }
         for m in &result.mutations {
-            let idle = Value::Obj(vec![
-                ("status".to_string(), Value::Str("idle".to_string())),
-                ("data".to_string(), Value::Null),
-                ("error".to_string(), Value::Null),
-            ]);
-            env.refs.push((m.clone(), idle));
+            env.refs.push((m.id.clone(), mutation_status("idle", Value::Null, Value::Null)));
         }
         env
     }
@@ -307,7 +302,24 @@ impl From<Vec<Value>> for Value {
     }
 }
 
-fn lookup(pairs: &[(String, Value)], name: &str) -> Value {
+/// The value a `Mutation` statement shows: `{status, data, error}`.
+pub fn mutation_status(status: &str, data: Value, error: Value) -> Value {
+    Value::Obj(vec![
+        ("status".to_string(), Value::Str(status.to_string())),
+        ("data".to_string(), data),
+        ("error".to_string(), error),
+    ])
+}
+
+/// Replaces `name`'s value, appending it when absent.
+pub fn upsert(pairs: &mut Vec<(String, Value)>, name: &str, value: Value) {
+    match pairs.iter_mut().find(|(k, _)| k == name) {
+        Some((_, slot)) => *slot = value,
+        None => pairs.push((name.to_string(), value)),
+    }
+}
+
+pub(crate) fn lookup(pairs: &[(String, Value)], name: &str) -> Value {
     pairs
         .iter()
         .find(|(k, _)| k == name)
