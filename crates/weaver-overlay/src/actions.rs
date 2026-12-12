@@ -17,7 +17,8 @@ pub const ALLOW_TASK: &str = "allow_task";
 pub const DENY: &str = "deny";
 pub const ALLOW_ALWAYS: &str = "allow_always";
 pub const NEW_CHAT: &str = "new_chat";
-pub const INTERNAL: &[&str] = &[ALLOW_ONCE, ALLOW_TASK, ALLOW_ALWAYS, DENY, NEW_CHAT];
+pub const TOGGLE_DETAILS: &str = "toggle_details";
+pub const INTERNAL: &[&str] = &[ALLOW_ONCE, ALLOW_TASK, ALLOW_ALWAYS, DENY, NEW_CHAT, TOGGLE_DETAILS];
 
 /// The statement name a reply uses for the next step of a task.
 pub const NEXT: &str = "next";

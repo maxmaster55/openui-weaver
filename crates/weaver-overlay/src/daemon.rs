@@ -20,6 +20,8 @@ use crate::actions::{self, PcAction};
 use crate::anchors::{Anchor, AnchorShape, Point, Rect};
 use crate::backend::{self, Backend, Input, Trigger};
 use crate::ball::{self, Activity, Ball, BallOptions, Scene};
+use crate::drag::{self, Drag, Target};
+use crate::focus::{Focus, FocusEvent};
 use crate::machine::{reduce, Effect, Event, Key, Keyboard, Shot, State, Turn};
 use crate::model::{self, ModelConfig};
 use crate::source::UiSource;
@@ -152,6 +154,14 @@ pub struct Daemon {
     ball: Ball,
     /// The keyboard the state machine last asked for (the ball overrides it).
     keyboard: Keyboard,
+    /// Whether the user is on the card or working elsewhere.
+    focus: Focus,
+    /// The card or ball under a held left button.
+    drag: Option<Drag>,
+    /// The last press on the card, for double-clicks.
+    last_click: Option<(Instant, (f64, f64))>,
+    /// Where the user put the ball this session (its top-left).
+    ball_pin: Option<(f64, f64)>,
     /// The latest capture this conversation took, to place the ball by.
     last_shot: Option<Shot>,
 }
@@ -191,8 +201,10 @@ impl Daemon {
         let (tx, rx) = channel();
         let (wake_tx, wake_rx) = UnixStream::pair().map_err(|e| e.to_string())?;
         wake_rx.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let mut view = View::new(w, h);
+        view.pin_card(drag::load());
         Ok(Daemon {
-            view: View::new(w, h),
+            view,
             backend,
             state: State::idle(),
             source: None,
@@ -212,6 +224,10 @@ impl Daemon {
             shown_reply: None,
             ball: Ball::default(),
             keyboard: Keyboard::OnDemand,
+            focus: Focus::Engaged,
+            drag: None,
+            last_click: None,
+            ball_pin: None,
             last_shot: None,
         })
     }
@@ -303,7 +319,7 @@ impl Daemon {
 
     fn on_request(&mut self, req: Request) -> Result<(), String> {
         match req {
-            Request::Ask(question) => self.event(Event::Trigger {
+            Request::Ask(question) => self.engage(FocusEvent::Hotkey).event(Event::Trigger {
                 question,
                 now: Instant::now(),
             }),
@@ -317,31 +333,91 @@ impl Daemon {
 
     fn on_input(&mut self, input: Input) -> Result<(), String> {
         match input {
-            Input::Hotkey => self.event(Event::Trigger {
+            Input::Hotkey => self.engage(FocusEvent::Hotkey).event(Event::Trigger {
                 question: None,
                 now: Instant::now(),
             }),
+            // Keys only count while the card has the user's attention.
+            Input::Key(_) if self.focus == Focus::Away => Ok(()),
             Input::Key(k) => self.event(Event::Key(k)),
+            Input::Elsewhere if self.focus == Focus::Away => Ok(()),
+            Input::Elsewhere => {
+                self.engage(FocusEvent::Elsewhere);
+                if self.state.on_screen() {
+                    self.backend.show(Keyboard::Passive)?;
+                }
+                Ok(())
+            }
+            Input::Motion { x, y } => {
+                let Some(d) = &mut self.drag else { return Ok(()) };
+                let boxed = match d.target {
+                    Target::Card => self.view.card_box(),
+                    Target::Ball => self.view.ball_box(),
+                };
+                let Some((_, size)) = boxed else { return Ok(()) };
+                match d.to((x, y), size, self.view.screen()) {
+                    Some(at) if d.target == Target::Card => self.view.pin_card(Some(at)),
+                    Some(at) => self.view.move_ball(at),
+                    None => return Ok(()),
+                }
+                self.dirty = true;
+                Ok(())
+            }
+            Input::Release => match self.drag.take() {
+                Some(d) if d.moved() && d.target == Target::Card => drag::save(self.view.card_box().map(|b| b.0)),
+                Some(d) if d.moved() => {
+                    self.ball_pin = self.view.ball_box().map(|b| b.0);
+                    Ok(())
+                }
+                // A click on the ball (not a drag) opens it.
+                Some(_) if self.view.ball_up() => self.open_ball(),
+                _ => Ok(()),
+            },
             Input::Scroll { dy } => {
                 if self.view.scroll_by(dy) {
                     self.dirty = true;
                 }
                 Ok(())
             }
-            Input::Press { x, y } => match self.view.press_at(x, y) {
+            Input::Press { x, y } => match self.view.press_at(x, y).inspect(|p| {
+                // Any click on the card (or the orb) brings the keyboard back.
+                if !matches!(p, Press::Outside) {
+                    self.focus = self.focus.on(FocusEvent::CardClicked);
+                    self.view.set_dimmed(false);
+                }
+            }) {
                 Ok(Press::ToAssistant(message)) => self.event(Event::Pressed { message }),
                 Ok(Press::Act(action)) => self.event(Event::Requested(action)),
                 Ok(Press::Permit(p)) => self.event(Event::Permit(p)),
                 Ok(Press::NewChat) => self.event(Event::NewChat),
-                Ok(Press::Ball) => {
-                    // Back to the card with the current progress; Escape stops again.
-                    self.ball.open();
-                    self.view.expand();
-                    self.backend.show(self.keyboard)?;
+                Ok(Press::Details) => {
+                    self.view.toggle_details()?;
                     self.dirty = true;
                     Ok(())
                 }
-                Ok(Press::Card | Press::Outside) => {
+                Ok(Press::Ball) => {
+                    // Opens on release unless it becomes a drag.
+                    self.drag = self.view.ball_box().map(|(at, _)| Drag::start(Target::Ball, (x, y), at));
+                    Ok(())
+                }
+                Ok(Press::Card) => {
+                    let now = Instant::now();
+                    if drag::double_click(self.last_click.take(), now, (x, y)) {
+                        // Double-click: back to where cards open by themselves.
+                        self.view.pin_card(None);
+                        drag::save(None)?;
+                    } else {
+                        self.last_click = Some((now, (x, y)));
+                        self.drag = self.view.card_box().map(|(at, _)| Drag::start(Target::Card, (x, y), at));
+                    }
+                    // Clicked back in from elsewhere: take the keyboard again.
+                    if !self.ball.collapsed() && self.state.on_screen() {
+                        self.show()?;
+                    }
+                    self.dirty = true;
+                    Ok(())
+                }
+                Ok(Press::Outside) => {
                     self.dirty = true;
                     Ok(())
                 }
@@ -485,7 +561,7 @@ impl Daemon {
                 self.keyboard = keyboard;
                 // Back from acting with the ball up: it reappears in its corner.
                 let ball = self.ball.collapsed() && matches!(self.activity(), Activity::Busy(_));
-                self.backend.show(if ball { Keyboard::Passive } else { keyboard })?;
+                self.backend.show(if ball { Keyboard::Passive } else { self.focus.keyboard(keyboard) })?;
                 self.dirty = true;
                 Ok(None)
             }
@@ -516,6 +592,14 @@ impl Daemon {
                 }
                 Ok(None)
             }
+            Effect::Copy(text) => {
+                self.backend.copy(text)?;
+                Ok(None)
+            }
+            Effect::Paste => Ok(self
+                .backend
+                .clipboard()
+                .map(|text| Event::Key(Key::Edit(crate::machine::Edit::Insert(text))))),
             Effect::Act(action) => {
                 let result = self.backend.act(&action);
                 if result.is_ok() {
@@ -606,6 +690,27 @@ impl Daemon {
         });
     }
 
+    /// Back to the card with the current progress; Escape stops again.
+    fn open_ball(&mut self) -> Result<(), String> {
+        self.ball.open();
+        self.view.expand();
+        self.show()?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn engage(&mut self, event: FocusEvent) -> &mut Self {
+        self.focus = self.focus.on(event);
+        self.view.set_dimmed(self.focus.dimmed());
+        self.dirty = true;
+        self
+    }
+
+    /// Show the card with the keyboard the state machine and focus allow.
+    fn show(&mut self) -> Result<(), String> {
+        self.backend.show(self.focus.keyboard(self.keyboard))
+    }
+
     fn activity(&self) -> Activity {
         let drawn = self.view.card() == &Card::Reply || self.view.anchor_count() > 0;
         ball::activity(&self.state, drawn)
@@ -641,7 +746,10 @@ impl Daemon {
                     })
                 }
             };
-            let to = corner.square(f64::from(w), f64::from(h), self.opts.ball.diameter(), ball::INSET);
+            let mut to = corner.square(f64::from(w), f64::from(h), self.opts.ball.diameter(), ball::INSET);
+            if let Some((x, y)) = self.ball_pin {
+                (to.x, to.y) = (x, y);
+            }
             // Collapsing while hidden (acting): it reappears in place.
             self.view.collapse(to, self.ball.orb(), self.opts.ball.size, shown);
             if shown {
@@ -651,7 +759,7 @@ impl Daemon {
         } else if !now && was {
             self.view.expand();
             if shown {
-                self.backend.show(self.keyboard)?;
+                self.show()?;
             }
             self.dirty = true;
         }
@@ -680,7 +788,7 @@ impl Daemon {
                     .flatten();
                 self.view.set(
                     Card::Prompt {
-                        input: input.clone(),
+                        input: input.display(),
                         question,
                         selection: selection.is_some(),
                     },
@@ -740,7 +848,7 @@ impl Daemon {
             // The card says it in plain words; the details go to the log.
             eprintln!("weaver-overlay: {e}");
             let retry = self.state.asked().map(str::to_owned);
-            self.view.set(Card::Error { message: e, retry }, vec![])
+            self.view.set(Card::Error { message: e, retry, details: false }, vec![])
         })
     }
 

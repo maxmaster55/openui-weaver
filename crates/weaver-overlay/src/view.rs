@@ -21,10 +21,14 @@ use weaver_orbs::Orb;
 use crate::actions::{self, PcAction};
 use crate::anchors::{self, Anchor, AnchorShape, Rect};
 use crate::ball::OrbState;
+use crate::errors::friendly;
 use crate::machine::Permit;
 use crate::library::{library, ANCHORS};
+use crate::drag;
 use crate::machine::Shot;
 
+/// The card's opacity while the user works elsewhere.
+pub const DIMMED: f64 = 0.6;
 /// Compact width of the panel (prompt, short answers, permits), in screen pixels.
 pub const CARD_W: f64 = 440.0;
 /// The widest a rich answer gets; never more than [`WIDE_SHARE`] of the screen.
@@ -58,13 +62,14 @@ pub enum Card {
     /// Asking before a PC action runs: what will happen, in plain words.
     /// `detail` is the exact command or file (a label and a code block).
     Permit { action: String, detail: Option<(String, String)>, always: String },
-    /// Something failed. `retry` is the question to ask again, if any.
-    Error { message: String, retry: Option<String> },
+    /// Something failed. `retry` is the question to ask again, if any;
+    /// `details` shows the raw `message` under the friendly words.
+    Error { message: String, retry: Option<String>, details: bool },
 }
 
 impl Card {
     pub fn error(message: impl Into<String>) -> Card {
-        Card::Error { message: message.into(), retry: None }
+        Card::Error { message: message.into(), retry: None, details: false }
     }
 }
 
@@ -73,29 +78,6 @@ pub const EXAMPLES: &[&str] = &["What's the weather in Cairo?", "Make me a bounc
 
 /// What the prompt's empty input suggests.
 pub const PLACEHOLDER: &str = "Weather in Cairo, make an animation, explain this error…";
-
-/// A failure in words for the person using the overlay: a title and one
-/// sentence. Technical details (parse issues, source text, JSON) stay in the
-/// log, never on the card.
-pub fn friendly(message: &str) -> (&'static str, String) {
-    let drawing = ["OpenUI Lang", "mid-statement", "holds no UI", "not drawable", "Mutation(", "Query(", " = "];
-    if drawing.iter().any(|d| message.contains(d)) {
-        return ("Couldn't draw that answer", "The answer came back in a shape the overlay can't show. Trying again usually works.".into());
-    }
-    let line = message.lines().next().unwrap_or_default().trim();
-    let codey = line.is_empty() || line.chars().any(|c| matches!(c, '{' | '}' | '[' | ']' | '`' | '<' | '>' | '\\'));
-    if codey {
-        return ("Something went wrong", "The request failed. The details are in the overlay's log.".into());
-    }
-    let mut text: String = line.chars().take(160).collect();
-    if text.len() < line.len() {
-        text.push('…');
-    }
-    if let Some(first) = text.get(..1) {
-        text = first.to_uppercase() + &text[1..];
-    }
-    ("Something went wrong", text)
-}
 
 /// `code` hard-wrapped to `cols` characters (long URLs have no spaces to
 /// break at) and cut to `lines` lines with an ellipsis, so it can never
@@ -194,7 +176,7 @@ impl Card {
             Card::None | Card::Reply => None,
             Card::Prompt { input, question, selection } => {
                 let sub = question.as_deref().map_or("null".into(), |q| lit(&format!("Follow-up to: {q}")));
-                let value = if input.is_empty() { String::new() } else { format!("{input}▏") };
+                let value = input.clone();
                 let mut items = vec![format!("CardHeader(\"Ask anything\", {sub})")];
                 if *selection {
                     items.push(hint("Using your selected text"));
@@ -248,14 +230,28 @@ impl Card {
                 control_stmt("always", actions::ALLOW_ALWAYS),
                 control_stmt("deny", actions::DENY),
             )),
-            Card::Error { message, retry } => {
-                let (title, body) = friendly(message);
+            Card::Error { message, retry, details } => {
+                let e = friendly(message);
                 let retry = retry.as_deref().filter(|q| !q.trim().is_empty());
-                let button = retry.map_or(String::new(), |q| {
-                    format!("Buttons([Button(\"Retry\", Action([@ToAssistant({})]), \"primary\")]), ", lit(q))
-                });
+                let mut buttons: Vec<String> = Vec::new();
+                if let Some(q) = retry {
+                    buttons.push(format!("Button(\"Retry\", Action([@ToAssistant({})]), \"primary\")", lit(q)));
+                }
+                buttons.push(control("details", if *details { "Hide details" } else { "Details" }, "tertiary"));
+                let raw = if *details {
+                    format!("Card([TextContent({}, \"small\")], \"sunk\"), ", lit(&code_block(message, CODE_COLS, CODE_LINES)))
+                } else {
+                    String::new()
+                };
                 let keys = if retry.is_some() { "Esc to close" } else { "Type to ask again · Esc to close" };
-                Some(format!("root = Card([Callout(\"error\", {}, {}), {button}{}])", lit(title), lit(&body), hint(keys)))
+                Some(format!(
+                    "root = Card([Callout(\"error\", {}, {}), {raw}Buttons([{}]), {}]){}",
+                    lit(e.title),
+                    lit(e.hint),
+                    buttons.join(", "),
+                    hint(keys),
+                    control_stmt("details", actions::TOGGLE_DETAILS)
+                ))
             }
         }
     }
@@ -295,6 +291,8 @@ pub struct View {
     /// How far a card taller than the screen allows is scrolled.
     scroll: f64,
     card_at: (f64, f64),
+    /// Where the user dragged the card to (top-left), if anywhere.
+    card_pin: Option<(f64, f64)>,
     card_alpha: Animated<f64>,
     /// Dark (0) to light (1) tokens, cross-faded when the scheme changes.
     light: Animated<f64>,
@@ -302,6 +300,8 @@ pub struct View {
     backdrop: Option<Shot>,
     anchors: Vec<Drawn>,
     opacity: Animated<f64>,
+    /// 1, or [`DIMMED`] while the user works elsewhere.
+    dim: Animated<f64>,
     clock: f64,
     /// The overlay's own frame, kept between presents.
     frame: Pixmap,
@@ -387,11 +387,13 @@ impl View {
             card_w: Animated::resting(CARD_W, motion::ui()),
             scroll: 0.0,
             card_at: (0.0, 0.0),
+            card_pin: None,
             card_alpha: Animated::resting(0.0, motion::ui()),
             light: Animated::resting(0.0, motion::ui()),
             backdrop: None,
             anchors: Vec::new(),
             opacity: Animated::resting(1.0, motion::ui()),
+            dim: Animated::resting(1.0, motion::ui()),
             clock: 0.0,
             frame: Pixmap::new(width, height).expect("screen size is non-zero"),
             drawn: None,
@@ -401,6 +403,14 @@ impl View {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Show or hide the raw text on the error card.
+    pub fn toggle_details(&mut self) -> Result<(), String> {
+        match self.card.clone() {
+            Card::Error { message, retry, details } => self.set(Card::Error { message, retry, details: !details }, vec![]),
+            _ => Ok(()),
+        }
     }
 
     pub fn card(&self) -> &Card {
@@ -626,12 +636,48 @@ impl View {
     /// where cards open.
     fn card_home(&self, side: f64) -> Rect {
         let (sw, sh) = (f64::from(self.width), f64::from(self.height));
+        if let Some((x, y)) = self.card_pin {
+            return Rect { x, y, w: side, h: side };
+        }
         Rect { x: (sw - side) / 2.0, y: (sh / 3.0 - side / 2.0).max(GAP), w: side, h: side }
     }
 
     /// Fade everything out (Escape).
     pub fn fade_out(&mut self) {
         self.opacity.set_target(0.0);
+    }
+
+    /// Put the card's top-left at `pin` from now on (`None`: back to where
+    /// cards open by themselves).
+    pub fn pin_card(&mut self, pin: Option<(f64, f64)>) {
+        self.card_pin = pin;
+        self.card_at = self.place_card();
+    }
+
+    /// The card's top-left and size, if it is up.
+    pub fn card_box(&self) -> Option<((f64, f64), (f64, f64))> {
+        self.card_rect().map(|r| ((r.x, r.y), (r.w, r.h)))
+    }
+
+    /// The ball's square in its corner (top-left and size), if it is up.
+    pub fn ball_box(&self) -> Option<((f64, f64), (f64, f64))> {
+        self.ball.as_ref().filter(|b| b.up()).map(|b| ((b.to.x, b.to.y), (b.to.w, b.to.h)))
+    }
+
+    /// Move the ball's square (dragging it).
+    pub fn move_ball(&mut self, at: (f64, f64)) {
+        if let Some(b) = &mut self.ball {
+            (b.to.x, b.to.y) = at;
+        }
+    }
+
+    pub fn screen(&self) -> (f64, f64) {
+        (f64::from(self.width), f64::from(self.height))
+    }
+
+    /// Step the card back (or forward again) while the user works elsewhere.
+    pub fn set_dimmed(&mut self, dimmed: bool) {
+        self.dim.set_target(if dimmed { DIMMED } else { 1.0 });
     }
 
     /// True once a fade-out has finished.
@@ -641,7 +687,7 @@ impl View {
 
     /// Jump every animation to its end (headless stills, reduced motion).
     pub fn settle(&mut self) {
-        for a in [&mut self.card_h, &mut self.card_w, &mut self.card_alpha, &mut self.light, &mut self.opacity] {
+        for a in [&mut self.card_h, &mut self.card_w, &mut self.card_alpha, &mut self.light, &mut self.opacity, &mut self.dim] {
             *a = Animated::resting(a.target(), a.config());
         }
         for d in &mut self.anchors {
@@ -691,6 +737,7 @@ impl View {
             }
         }
         moving |= self.opacity.advance(dt);
+        moving |= self.dim.advance(dt);
         for d in &mut self.anchors {
             if self.clock >= d.delay {
                 moving |= d.progress.advance(dt);
@@ -722,6 +769,9 @@ impl View {
     fn place_card(&self) -> (f64, f64) {
         let (sw, sh) = (f64::from(self.width), f64::from(self.height));
         let h = self.card_h.target();
+        if let Some(pin) = self.card_pin {
+            return drag::clamp(pin, (self.card_w.value(), h), (sw, sh));
+        }
         let (goal, w) = (self.card_w.target(), self.card_w.value());
         let bounds = self.anchors.iter().map(|d| d.anchor.bounds()).reduce(|a, b| a.union(&b));
         let Some(b) = bounds else {
@@ -799,6 +849,7 @@ impl View {
                 actions::ALLOW_ALWAYS if ours => Ok(Press::Permit(Permit::Always)),
                 actions::DENY if ours => Ok(Press::Permit(Permit::Deny)),
                 actions::NEW_CHAT if ours => Ok(Press::NewChat),
+                actions::TOGGLE_DETAILS if ours => Ok(Press::Details),
                 t if actions::INTERNAL.contains(&t) => Err(format!("a reply may not run the overlay's own `{t}`")),
                 t => PcAction::from_tool(t, &args).map(Press::Act),
             };
@@ -845,7 +896,7 @@ impl View {
     /// element carries the overall opacity itself, so no screen-sized layer
     /// is needed.
     pub fn draw(&mut self, target: &mut PixmapMut<'_>) -> Result<(), String> {
-        let opacity = self.opacity.value().clamp(0.0, 1.0) as f32;
+        let opacity = (self.opacity.value() * self.dim.value()).clamp(0.0, 1.0) as f32;
         if opacity <= 0.0 {
             return Ok(());
         }
@@ -1061,6 +1112,8 @@ pub enum Press {
     NewChat,
     /// The smart ball: open it back into the card.
     Ball,
+    /// "Details" on the error card: show or hide the raw error.
+    Details,
 }
 
 #[cfg(test)]
@@ -1330,15 +1383,27 @@ mod tests {
     #[test]
     fn a_reply_that_cannot_be_parsed_never_shows_its_source() {
         let message = "the model's reply is not valid OpenUI Lang: Mutation run_command in `next = Mutation(\"run_command\", {cmd: \"ls\"})`";
-        let card = Card::Error { message: message.into(), retry: Some("weather?".into()) };
+        let card = Card::Error { message: message.into(), retry: Some("weather?".into()), details: false };
         let src = card.source().expect("error card has source");
         assert!(src.contains("Couldn't draw that answer"), "{src}");
         assert!(src.contains("@ToAssistant(\"weather?\")"), "{src}");
-        for raw in ["Mutation", "run_command", "cmd:", "OpenUI Lang"] {
+        assert!(src.contains("\"Details\""), "{src}");
+        for raw in ["run_command", "cmd:", "OpenUI Lang"] {
             assert!(!src.contains(raw), "{raw} leaked: {src}");
         }
-        let (_, json) = friendly(r#"{"error":{"message":"rate limited"}}"#);
-        assert!(!json.contains('{'), "{json}");
+        // The raw text is there only behind the Details toggle.
+        let open = Card::Error { message: message.into(), retry: None, details: true }.source().unwrap();
+        assert!(open.contains("run_command") && open.contains("Hide details"), "{open}");
+    }
+
+    #[test]
+    fn details_toggle_press_flips_the_error_card() {
+        let mut v = View::new(1280, 800);
+        v.set(Card::Error { message: "x: io: Connection refused".into(), retry: Some("hi".into()), details: false }, vec![]).unwrap();
+        v.settle();
+        assert!(v.card().clone() == Card::Error { message: "x: io: Connection refused".into(), retry: Some("hi".into()), details: false });
+        v.toggle_details().unwrap();
+        assert!(matches!(v.card(), Card::Error { details: true, .. }));
     }
 
     #[test]

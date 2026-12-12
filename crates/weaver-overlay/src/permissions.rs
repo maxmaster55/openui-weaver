@@ -14,13 +14,18 @@ pub struct Permissions {
     kinds: BTreeSet<String>,
 }
 
-/// Where the list lives, or `None` with no home directory.
-pub fn default_path() -> Option<PathBuf> {
+/// `$XDG_CONFIG_HOME/weaver-overlay` (default `~/.config`), or `None` with no home directory.
+pub fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("weaver-overlay").join("always-allow"))
+    Some(base.join("weaver-overlay"))
+}
+
+/// Where the list lives, or `None` with no home directory.
+pub fn default_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("always-allow"))
 }
 
 impl Permissions {

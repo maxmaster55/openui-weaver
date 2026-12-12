@@ -9,27 +9,28 @@ use resvg::tiny_skia::Pixmap;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClipOrdering, MapState, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+    Atom, AtomEnum, ChangeWindowAttributesAux, InputFocus, ClipOrdering, MapState, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
     CreateWindowAux, EventMask, GrabMode, GrabStatus, ImageFormat, Keycode, ModMask, PropMode,
     Rectangle, SelectionNotifyEvent, SelectionRequestEvent, StackMode, VisualClass, Window, WindowClass,
     KEY_PRESS_EVENT, KEY_RELEASE_EVENT, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
     SELECTION_NOTIFY_EVENT,
 };
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xkb::ConnectionExt as _;
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::CURRENT_TIME;
 
+use super::xkb::Xkb;
 use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, Backend, Control, Desktop, Input, Rows, Trigger};
 use crate::actions::{self, MouseButton, PcAction};
 use crate::anchors::Rect;
-use crate::machine::{Key, Keyboard};
+use crate::machine::Keyboard;
 
 const XK_ESCAPE: u32 = 0xff1b;
 const XK_RETURN: u32 = 0xff0d;
-const XK_KP_ENTER: u32 = 0xff8d;
-const XK_BACKSPACE: u32 = 0xff08;
 
 /// A parsed hotkey like `Super+slash`.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,19 +75,6 @@ impl Hotkey {
     }
 }
 
-/// Keysym to overlay key. Latin-1 keysyms are their code point.
-pub fn key_of(keysym: u32) -> Option<Key> {
-    match keysym {
-        XK_ESCAPE => Some(Key::Escape),
-        XK_RETURN | XK_KP_ENTER => Some(Key::Enter),
-        XK_BACKSPACE => Some(Key::Backspace),
-        0x20..=0x7e | 0xa0..=0xff => char::from_u32(keysym).map(Key::Char),
-        // Unicode keysyms (0x01000000 + code point).
-        0x0100_0100..=0x0110_ffff => char::from_u32(keysym - 0x0100_0000).map(Key::Char),
-        _ => None,
-    }
-}
-
 pub struct X11 {
     conn: RustConnection,
     root: Window,
@@ -102,6 +90,8 @@ pub struct X11 {
     escape: Keycode,
     mapped: bool,
     grabbed_keyboard: bool,
+    /// The shape's input region: clicks elsewhere are the user working elsewhere.
+    input: Vec<Rect>,
     grabbed_escape: bool,
     max_request: usize,
     atom_clipboard: Atom,
@@ -113,6 +103,25 @@ pub struct X11 {
     atom_atom: Atom,
     atom_property: Atom,
     clip_text: Option<String>,
+    atom_xkb_names: Atom,
+    xkb: Xkb,
+}
+
+/// `_XKB_RULES_NAMES`: rules, model, layout, variant, options, NUL-separated.
+fn read_xkb_names(conn: &RustConnection, root: Window, atom: Atom) -> Result<[String; 5], String> {
+    let reply = conn
+        .get_property(false, root, atom, AtomEnum::STRING, 0, 1024)
+        .map_err(|e| err("read _XKB_RULES_NAMES")(e.to_string()))?
+        .reply()
+        .map_err(|e| err("read _XKB_RULES_NAMES")(e.to_string()))?;
+    parse_xkb_names(&reply.value)
+        .ok_or_else(|| "X11: the root window has no _XKB_RULES_NAMES, so the keyboard layout is unknown".into())
+}
+
+fn parse_xkb_names(value: &[u8]) -> Option<[String; 5]> {
+    let mut parts = value.split(|&b| b == 0).map(|p| String::from_utf8_lossy(p).into_owned());
+    let names: [String; 5] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+    (!names[0].is_empty()).then_some(names)
 }
 
 fn err(what: &str) -> impl Fn(String) -> String + '_ {
@@ -203,7 +212,14 @@ impl X11 {
                 .border_pixel(0)
                 .colormap(cmap)
                 .override_redirect(1)
-                .event_mask(EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::PROPERTY_CHANGE),
+                .event_mask(
+                    EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::BUTTON1_MOTION
+                        | EventMask::KEY_PRESS
+                        | EventMask::PROPERTY_CHANGE
+                        | EventMask::FOCUS_CHANGE,
+                ),
         )
         .map_err(|e| err("create window")(e.to_string()))?;
         conn.change_property8(
@@ -268,6 +284,37 @@ impl X11 {
         let atom_string = AtomEnum::STRING.into();
         let atom_atom = AtomEnum::ATOM.into();
         let atom_property = intern(&conn, b"WEAVER_SEL")?;
+        let atom_xkb_names = intern(&conn, b"_XKB_RULES_NAMES")?;
+        // Become XKB-aware (group in key events) and hear layout changes.
+        let xkb_ok = conn
+            .xkb_use_extension(1, 0)
+            .map_err(|e| err("XKB")(e.to_string()))?
+            .reply()
+            .map_err(|e| err("XKB")(e.to_string()))?
+            .supported;
+        if !xkb_ok {
+            return Err("X11: the XKEYBOARD extension is missing, so the prompt can't follow the keyboard layout".into());
+        }
+        // XI 2.2 raw clicks reach us whatever window (or grab) gets them: how
+        // a click outside the card is noticed while it passes through.
+        let xi = conn
+            .xinput_xi_query_version(2, 2)
+            .map_err(|e| err("XInput2")(e.to_string()))?
+            .reply()
+            .map_err(|e| err("XInput2")(e.to_string()))?;
+        if (xi.major_version, xi.minor_version) < (2, 2) {
+            return Err("X11: XInput 2.2 is missing, so the overlay can't tell when you click elsewhere".into());
+        }
+        conn.xinput_xi_select_events(
+            root,
+            &[xinput::EventMask {
+                deviceid: xinput::Device::ALL_MASTER.into(),
+                mask: vec![xinput::XIEventMask::RAW_BUTTON_PRESS],
+            }],
+        )
+        .map_err(|e| err("XInput2 select")(e.to_string()))?;
+        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE))
+            .map_err(|e| err("watch the keyboard layout")(e.to_string()))?;
 
         let mut x = X11 {
             max_request: conn.maximum_request_bytes(),
@@ -285,6 +332,7 @@ impl X11 {
             escape,
             mapped: false,
             grabbed_keyboard: false,
+            input: Vec::new(),
             grabbed_escape: false,
             atom_clipboard,
             atom_primary,
@@ -295,7 +343,10 @@ impl X11 {
             atom_atom,
             atom_property,
             clip_text: None,
+            atom_xkb_names,
+            xkb: Xkb::new("X11")?,
         };
+        x.load_keymap()?;
         x.set_input(&[])?;
         if let Some((code, mods, name)) = hk {
             for mods in lock_variants(mods) {
@@ -338,6 +389,7 @@ impl X11 {
     }
 
     fn set_input(&mut self, rects: &[Rect]) -> Result<(), String> {
+        self.input = rects.to_vec();
         let rects: Vec<Rectangle> = rects
             .iter()
             .filter_map(|r| clamp_damage(*r, self.width, self.height))
@@ -362,14 +414,32 @@ impl X11 {
         Ok(())
     }
 
-    fn keysym(&self, keycode: Keycode, state: u16) -> u32 {
-        let base = (keycode - self.min_keycode) as usize * self.per_keycode;
-        let shifted = state & u16::from(ModMask::SHIFT) != 0;
-        let syms = &self.keysyms[base..base + self.per_keycode];
-        match (shifted, syms.get(1)) {
-            (true, Some(&s)) if s != 0 => s,
-            _ => syms[0],
-        }
+    fn pointer_outside_input(&self) -> Result<bool, String> {
+        let p = self
+            .conn
+            .query_pointer(self.root)
+            .map_err(|e| err("query pointer")(e.to_string()))?
+            .reply()
+            .map_err(|e| err("query pointer")(e.to_string()))?;
+        let (x, y) = (f64::from(p.root_x), f64::from(p.root_y));
+        Ok(!self.input.iter().any(|r| r.contains(x, y)))
+    }
+
+    fn focus_owner(&self) -> Result<Window, String> {
+        Ok(self
+            .conn
+            .get_input_focus()
+            .map_err(|e| err("read focus")(e.to_string()))?
+            .reply()
+            .map_err(|e| err("read focus")(e.to_string()))?
+            .focus)
+    }
+
+    /// Compile the keymap the session uses (`_XKB_RULES_NAMES`, kept
+    /// current by setxkbmap and the desktop's layout settings).
+    fn load_keymap(&mut self) -> Result<(), String> {
+        let names = read_xkb_names(&self.conn, self.root, self.atom_xkb_names)?;
+        self.xkb.set_keymap_names(&names).map_err(|e| format!("X11: {e}"))
     }
 
     fn grab_escape(&mut self, on: bool) -> Result<(), String> {
@@ -418,6 +488,10 @@ impl X11 {
                         .map_err(|e| err("grab keyboard")(e.to_string()))?
                         .status;
                     if status == GrabStatus::SUCCESS {
+                        // Real focus too, so the desktop agrees where keys go.
+                        self.conn
+                            .set_input_focus(InputFocus::POINTER_ROOT, self.win, CURRENT_TIME)
+                            .map_err(|e| err("focus")(e.to_string()))?;
                         self.grabbed_keyboard = true;
                         return Ok(());
                     }
@@ -431,6 +505,13 @@ impl X11 {
                     .ungrab_keyboard(CURRENT_TIME)
                     .map_err(|e| err("ungrab keyboard")(e.to_string()))?;
                 self.grabbed_keyboard = false;
+                // Without a window manager to move it, hand focus back to
+                // whatever is under the pointer.
+                if self.focus_owner()? == self.win {
+                    self.conn
+                        .set_input_focus(InputFocus::POINTER_ROOT, InputFocus::POINTER_ROOT, CURRENT_TIME)
+                        .map_err(|e| err("unfocus")(e.to_string()))?;
+                }
                 Ok(())
             }
             _ => Ok(()),
@@ -510,23 +591,39 @@ impl Backend for X11 {
                     out.push(Input::Hotkey)
                 }
                 Event::KeyPress(k) => {
-                    let state = u16::from(k.state);
-                    let keysym = self.keysym(k.detail, state);
-                    let key = if state & u16::from(ModMask::CONTROL) != 0
-                        && matches!(key_of(keysym), Some(Key::Char('n' | 'N')))
-                    {
-                        Some(Key::NewChat)
-                    } else {
-                        key_of(keysym)
-                    };
-                    if let Some(key) = key {
+                    // XKB-aware clients get the effective modifiers and the
+                    // layout group (bits 13-14) in every key event.
+                    let state = u32::from(u16::from(k.state));
+                    self.xkb.update(state & 0xff, 0, 0, (state >> 13) & 3);
+                    if let Some(key) = self.xkb.key(u32::from(k.detail)) {
                         out.push(Input::Key(key));
                     }
+                }
+                // Buttons 1-3 outside the card's input region: working elsewhere.
+                Event::XinputRawButtonPress(b) if self.mapped && (1..=3).contains(&b.detail) => {
+                    if self.pointer_outside_input()? {
+                        out.push(Input::Elsewhere);
+                    }
+                }
+                // Alt+Tab and the like: the desktop focused another window.
+                Event::FocusOut(f) if f.event == self.win && self.grabbed_keyboard => {
+                    if self.focus_owner()? != self.win {
+                        out.push(Input::Elsewhere);
+                    }
+                }
+                Event::PropertyNotify(p) if p.window == self.root && p.atom == self.atom_xkb_names => {
+                    self.load_keymap()?
                 }
                 Event::ButtonPress(b) if b.detail == 1 => out.push(Input::Press {
                     x: b.event_x as f64,
                     y: b.event_y as f64,
                 }),
+                // The press's implicit grab keeps these coming off the card.
+                Event::MotionNotify(m) => out.push(Input::Motion {
+                    x: m.event_x as f64,
+                    y: m.event_y as f64,
+                }),
+                Event::ButtonRelease(b) if b.detail == 1 => out.push(Input::Release),
                 Event::ButtonPress(b) if b.detail == 4 || b.detail == 5 => {
                     out.push(Input::Scroll { dy: if b.detail == 5 { 60.0 } else { -60.0 } })
                 }
@@ -872,11 +969,32 @@ impl Control for X11 {
     fn selected_text(&mut self) -> Option<String> {
         self.convert_selection(self.atom_primary)
     }
+
+    fn clipboard(&mut self) -> Option<String> {
+        self.convert_selection(self.atom_clipboard)
+            .or_else(|| self.convert_selection(self.atom_primary))
+    }
+
+    fn copy(&mut self, text: String) -> Result<(), String> {
+        self.clip_text = Some(text);
+        self.conn
+            .set_selection_owner(self.win, self.atom_clipboard, CURRENT_TIME)
+            .map_err(|e| err("own the clipboard")(e.to_string()))?;
+        self.flush()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xkb_rule_names_parse() {
+        let names = parse_xkb_names(b"evdev\0pc105\0us,ara\0,\0grp:alt_shift_toggle\0").unwrap();
+        assert_eq!(names[2], "us,ara");
+        assert_eq!(names[4], "grp:alt_shift_toggle");
+        assert!(parse_xkb_names(b"").is_none());
+    }
 
     #[test]
     fn hotkeys_parse() {
@@ -898,19 +1016,5 @@ mod tests {
         assert_eq!(Hotkey::parse("Shift+Super+F23").unwrap().keysym, 0xffd4);
         assert!(Hotkey::parse("Hyper+slash").is_err());
         assert!(Hotkey::parse("Super+Banana").is_err());
-    }
-
-    #[test]
-    fn keysyms_map_to_keys() {
-        assert_eq!(key_of(0xff1b), Some(Key::Escape));
-        assert_eq!(key_of(0xff0d), Some(Key::Enter));
-        assert_eq!(key_of('Q' as u32), Some(Key::Char('Q')));
-        assert_eq!(key_of(0xe9), Some(Key::Char('é')));
-        assert_eq!(key_of(0x0100_20ac), Some(Key::Char('€')));
-        assert_eq!(
-            key_of(0xffe1),
-            None,
-            "Shift alone is not a key for the prompt"
-        );
     }
 }
