@@ -22,6 +22,7 @@ use crate::backend::{self, Backend, Input, Trigger};
 use crate::ball::{self, Activity, Ball, BallOptions, Scene};
 use crate::drag::{self, Drag, Target};
 use crate::focus::{Focus, FocusEvent};
+use crate::secret::Vault;
 use crate::machine::{reduce, Effect, Event, Key, Keyboard, Shot, State, Turn};
 use crate::model::{self, ModelConfig};
 use crate::source::UiSource;
@@ -136,6 +137,8 @@ pub struct Daemon {
     request: Option<Request2>,
     /// The running command or file write, so Escape can kill it.
     running: Option<Request2>,
+    /// The running task's secrets; see [`crate::secret`].
+    vault: Vault,
     generation: u64,
     tx: Sender<(u64, ModelMsg)>,
     rx: Receiver<(u64, ModelMsg)>,
@@ -210,6 +213,7 @@ impl Daemon {
             source: None,
             request: None,
             running: None,
+            vault: Vault::default(),
             generation: 0,
             tx,
             rx,
@@ -485,8 +489,14 @@ impl Daemon {
             let was_shown = state.on_screen();
             let (state, mut effects) = reduce(state, event);
             self.state = state;
-            // Already allowed for good: skip the card and act at once.
-            let auto = matches!(&self.state, State::Permitting { action, .. } if self.opts.permissions.allows(action));
+            // The task is over: its secrets go (zeroed on drop).
+            if self.state.task().is_none() {
+                self.vault.forget();
+            }
+            // Already allowed for good: skip the card and act at once. A
+            // command that uses the user's password always asks.
+            let auto = matches!(&self.state, State::Permitting { action, .. }
+                if self.opts.permissions.allows(action) && !matches!(action, PcAction::Run { password: Some(_), .. }));
             if auto {
                 effects.retain(|e| !matches!(e, Effect::ShowOverlay(_)));
             }
@@ -596,6 +606,10 @@ impl Daemon {
                 self.backend.copy(text)?;
                 Ok(None)
             }
+            Effect::KeepSecret { n, secret } => {
+                self.vault.keep(n, secret);
+                Ok(None)
+            }
             Effect::Paste => Ok(self
                 .backend
                 .clipboard()
@@ -618,8 +632,10 @@ impl Daemon {
         self.running = Some(Request2 { generation, cancel: cancel.clone() });
         let tx = self.tx.clone();
         let wake = self.wake_tx.try_clone().expect("dup of a socketpair end");
+        // The thread's own copy, zeroed when the command is done.
+        let vault = self.vault.clone();
         std::thread::spawn(move || {
-            let report = crate::exec::run(&action, &cancel);
+            let report = crate::exec::run(&action, &vault, &cancel);
             if tx.send((generation, ModelMsg::Ran(report))).is_ok() {
                 if let Err(e) = (&wake).write(&[1]) {
                     eprintln!("weaver-overlay: waking the daemon: {e}");
@@ -818,6 +834,16 @@ impl Daemon {
                 let q = self.state.asked().unwrap_or_default().to_owned();
                 self.view.set(Card::Thinking { question: q, progress: Some(format!("{} · Esc to stop", action.describe())) }, vec![])
             }
+            State::Answering { question, entry, .. } => self.view.set(
+                Card::Ask {
+                    label: question.label.clone(),
+                    hint: question.hint.clone(),
+                    secret: question.kind == crate::actions::ValueKind::Secret,
+                    value: entry.display(),
+                    choices: question.choices.clone(),
+                },
+                vec![],
+            ),
             State::Permitting { action, .. } => self.view.set(
                 Card::Permit {
                     action: action.describe(),

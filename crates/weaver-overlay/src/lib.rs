@@ -20,5 +20,6 @@ pub mod library;
 pub mod machine;
 pub mod model;
 pub mod permissions;
+pub mod secret;
 pub mod source;
 pub mod view;

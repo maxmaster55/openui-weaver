@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use resvg::tiny_skia::Pixmap;
 
-use crate::actions::PcAction;
+use crate::actions::{PcAction, Question, ValueKind};
 pub use crate::edit::Edit;
 use crate::edit::TextInput;
+use crate::secret::{self, Secret};
 
 /// A captured screen. Shared, because a conversation keeps its latest shot
 /// while the view and the model request read it too.
@@ -116,11 +117,38 @@ pub struct Task {
     pub consent: Consent,
     /// The last action, for the progress line.
     pub doing: String,
+    /// Secrets the user gave so far; the next one is `{{secret:secrets+1}}`.
+    pub secrets: u32,
 }
 
 impl Task {
     fn new() -> Task {
-        Task { steps: 0, consent: Consent::PerAction, doing: String::new() }
+        Task { steps: 0, consent: Consent::PerAction, doing: String::new(), secrets: 0 }
+    }
+}
+
+/// What the user is typing on the input card.
+#[derive(Clone, Debug)]
+pub enum Entry {
+    Typed(TextInput),
+    /// A secret: never in a [`TextInput`] (its undo history would keep copies).
+    Hidden(Secret),
+}
+
+impl Entry {
+    fn for_kind(kind: ValueKind) -> Entry {
+        match kind {
+            ValueKind::Secret => Entry::Hidden(Secret::new()),
+            _ => Entry::Typed(TextInput::default()),
+        }
+    }
+
+    /// What the field shows: the text with its caret, or one `•` per character.
+    pub fn display(&self) -> String {
+        match self {
+            Entry::Typed(t) => t.display(),
+            Entry::Hidden(s) => "•".repeat(s.len()),
+        }
     }
 }
 
@@ -157,6 +185,8 @@ pub enum State {
     Acting { turns: Vec<Turn>, action: PcAction, task: Task },
     /// A command or file write runs in the background; the overlay stays up.
     Running { turns: Vec<Turn>, action: PcAction, task: Task },
+    /// The input card: the model asked the user for a value.
+    Answering { turns: Vec<Turn>, question: Question, entry: Entry, task: Task },
     /// The overlay is fading out.
     Dismissing { turns: Vec<Turn> },
     /// Something failed; the message stays on screen until Escape.
@@ -217,6 +247,8 @@ pub enum Effect {
     Copy(String),
     /// Read the clipboard and insert it into the prompt.
     Paste,
+    /// Hold a secret the user typed as `{{secret:n}}` until the task ends.
+    KeepSecret { n: u32, secret: Secret },
 }
 
 impl State {
@@ -236,6 +268,7 @@ impl State {
             | State::Permitting { turns, .. }
             | State::Acting { turns, .. }
             | State::Running { turns, .. }
+            | State::Answering { turns, .. }
             | State::Dismissing { turns }
             | State::Error { turns, .. } => turns,
         }
@@ -252,6 +285,7 @@ impl State {
             | State::Permitting { turns, .. }
             | State::Acting { turns, .. }
             | State::Running { turns, .. }
+            | State::Answering { turns, .. }
             | State::Dismissing { turns }
             | State::Error { turns, .. } => turns,
         }
@@ -305,7 +339,10 @@ impl State {
             State::Capturing { task, .. } | State::Asking { task, .. } | State::Streaming { task, .. } => {
                 task.as_ref()
             }
-            State::Permitting { task, .. } | State::Acting { task, .. } | State::Running { task, .. } => Some(task),
+            State::Permitting { task, .. }
+            | State::Acting { task, .. }
+            | State::Running { task, .. }
+            | State::Answering { task, .. } => Some(task),
             _ => None,
         }
     }
@@ -383,6 +420,10 @@ fn dismiss(mut turns: Vec<Turn>, was_asking: bool) -> (State, Vec<Effect>) {
 
 /// Ask for permission, or act right away when the task already has it.
 fn propose(turns: Vec<Turn>, action: PcAction, task: Task) -> (State, Vec<Effect>) {
+    if let PcAction::Ask(question) = action {
+        let entry = Entry::for_kind(question.kind);
+        return (State::Answering { turns, question, entry, task }, vec![Effect::ShowOverlay(Keyboard::Exclusive)]);
+    }
     match task.consent {
         _ if action == PcAction::LookAtScreen => act(turns, action, task),
         Consent::WholeTask => act(turns, action, task),
@@ -553,10 +594,90 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
             vec![Effect::ShowOverlay(Keyboard::OnDemand)],
         ),
 
+        (S::Answering { turns, question, entry, task }, Event::Key(key)) => answering(turns, question, entry, task, key),
+        (S::Answering { turns, question, task, .. }, Event::Pressed { message }) if question.choices.contains(&message) => {
+            answered(turns, &question, message, task)
+        }
+
         (S::Dismissing { turns }, Event::FadedOut { now }) => (S::Idle { turns, since: Some(now) }, vec![Effect::HideOverlay]),
 
         (state, _) => (state, vec![]),
     }
+}
+
+/// A key on the input card.
+fn answering(mut turns: Vec<Turn>, question: Question, entry: Entry, mut task: Task, key: Key) -> (State, Vec<Effect>) {
+    let (entry, effects) = match (entry, key) {
+        (_, Key::Escape) => {
+            turns.push(Turn::said(format!("(I did not answer \"{}\".)", question.label)));
+            return dismiss(turns, false);
+        }
+        (Entry::Hidden(secret), Key::Enter) if !secret.is_empty() => {
+            task.secrets += 1;
+            let n = task.secrets;
+            let text = format!(
+                "(I entered \"{}\" privately; you will never see it. It is {}: put that handle exactly where the value \
+                 goes, in run_command's cmd or as its `password` for a sudo command. Never ask me to type it in chat.)",
+                question.label,
+                secret::handle(n)
+            );
+            let (state, mut effects) = ask(turns, text, None, None, Some(task));
+            effects.insert(0, Effect::KeepSecret { n, secret });
+            return (state, effects);
+        }
+        (Entry::Typed(input), Key::Enter) if question.kind != ValueKind::Choice => {
+            let value = input.text().trim().to_owned();
+            let ok = match question.kind {
+                ValueKind::Number => value.parse::<f64>().is_ok_and(f64::is_finite),
+                _ => !value.is_empty(),
+            };
+            if ok {
+                return answered(turns, &question, value, task);
+            }
+            (Entry::Typed(input), vec![])
+        }
+        (Entry::Hidden(mut s), Key::Char(c)) => {
+            s.push(c.encode_utf8(&mut [0; 4]));
+            (Entry::Hidden(s), vec![])
+        }
+        (Entry::Hidden(mut s), Key::Edit(Edit::Insert(text))) => {
+            s.push(text.trim_end_matches(['\n', '\r']));
+            (Entry::Hidden(s), vec![])
+        }
+        (Entry::Hidden(mut s), Key::Edit(Edit::Backspace { word })) => {
+            if word {
+                s.clear();
+            } else {
+                s.pop();
+            }
+            (Entry::Hidden(s), vec![])
+        }
+        (entry, Key::Paste) => (entry, vec![Effect::Paste]),
+        (Entry::Typed(mut input), Key::Char(c)) => {
+            input.apply(Edit::Insert(c.to_string()));
+            (Entry::Typed(input), vec![])
+        }
+        (Entry::Typed(mut input), Key::Edit(e)) => {
+            input.apply(e);
+            (Entry::Typed(input), vec![])
+        }
+        (Entry::Typed(input), Key::Copy) => {
+            let copied = input.selected().map(Effect::Copy).into_iter().collect();
+            (Entry::Typed(input), copied)
+        }
+        (Entry::Typed(mut input), Key::Cut) => {
+            let cut = input.cut().map(Effect::Copy).into_iter().collect();
+            (Entry::Typed(input), cut)
+        }
+        // Copying a secret, caret moves in it, Enter on an empty field: nothing.
+        (entry, _) => (entry, vec![]),
+    };
+    (State::Answering { turns, question, entry, task }, effects)
+}
+
+/// A plain answer goes to the model as the next turn of the task.
+fn answered(turns: Vec<Turn>, question: &Question, value: String, task: Task) -> (State, Vec<Effect>) {
+    ask(turns, format!("(I answered \"{}\": {value})", question.label), None, None, Some(task))
 }
 
 /// Ask what was typed: text-only unless it is about the screen; then with
@@ -604,6 +725,93 @@ mod tests {
 
     fn click() -> PcAction {
         PcAction::Click { x: 10, y: 20, button: crate::actions::MouseButton::Left, double: false }
+    }
+
+    fn asking(kind: ValueKind, choices: &[&str]) -> State {
+        let question = Question { label: "Your password".into(), kind, choices: choices.iter().map(|c| c.to_string()).collect(), hint: None };
+        let ask = PcAction::Ask(question);
+        let (s, fx) = run(State::idle(), vec![trigger(Some("update my system")), captured(), Event::Token("x".into()), Event::Done { action: Some(ask) }]);
+        assert!(matches!(s, State::Answering { .. }), "{s:?}");
+        assert!(matches!(fx.last(), Some(Effect::ShowOverlay(Keyboard::Exclusive))));
+        s
+    }
+
+    fn typed(text: &str) -> Vec<Event> {
+        text.chars().map(|c| Event::Key(Key::Char(c))).collect()
+    }
+
+    #[test]
+    fn ask_value_sends_plain_answers_and_validates_numbers() {
+        let (s, _) = run(asking(ValueKind::Number, &[]), typed("abc"));
+        let (s, fx) = run(s, vec![Event::Key(Key::Enter)]);
+        assert!(matches!(s, State::Answering { .. }) && fx.is_empty(), "not a number: stays");
+        let (s, _) = run(asking(ValueKind::Number, &[]), typed("42.5"));
+        let (s, fx) = run(s, vec![Event::Key(Key::Enter)]);
+        assert!(matches!(&s, State::Asking { task: Some(_), .. }));
+        assert_eq!(s.question(), Some("(I answered \"Your password\": 42.5)"));
+        assert!(matches!(fx.last(), Some(Effect::Ask { .. })));
+        // Choices: a button press picks; anything else pressed is ignored.
+        let s = asking(ValueKind::Choice, &["Fast", "Safe"]);
+        let (s, _) = run(s, vec![Event::Pressed { message: "Other".into() }]);
+        let (s, _) = run(s, vec![Event::Pressed { message: "Safe".into() }]);
+        assert_eq!(s.question(), Some("(I answered \"Your password\": Safe)"));
+        // Escape skips and says so.
+        let (s, _) = run(asking(ValueKind::Text, &[]), vec![Event::Key(Key::Escape)]);
+        assert!(matches!(s, State::Dismissing { .. }));
+    }
+
+    /// The model, the history and the logs only ever see the handle.
+    #[test]
+    fn a_secret_never_leaks_into_history_prompt_or_logs() {
+        const PW: &str = "s3cr3t-Pa55";
+        let mut log = String::new();
+        let mut state = asking(ValueKind::Secret, &[]);
+        let mut events = typed(PW);
+        events.push(Event::Key(Key::Edit(Edit::Insert("!x".into()))));
+        events.push(Event::Key(Key::Edit(Edit::Backspace { word: false })));
+        events.push(Event::Key(Key::Copy));
+        events.push(Event::Key(Key::Enter));
+        let mut vault = crate::secret::Vault::default();
+        for e in events {
+            let (s, fx) = reduce(state, e);
+            if let State::Answering { entry, .. } = &s {
+                assert_eq!(entry.display().chars().count(), entry.display().matches('•').count());
+            }
+            log.push_str(&format!("{s:?}\n{fx:?}\n"));
+            for f in fx {
+                if let Effect::KeepSecret { n, secret } = f {
+                    vault.keep(n, secret);
+                }
+            }
+            state = s;
+        }
+        assert_eq!(vault.substitute("{{secret:1}}").unwrap().expose(), format!("{PW}!"));
+        assert_eq!(state.task().map(|t| t.secrets), Some(1));
+        // The model plans a sudo command with the handle; it runs; the report returns.
+        let cmd = PcAction::Run { cmd: "sudo -k true".into(), cwd: None, why: None, password: Some("{{secret:1}}".into()) };
+        let (s, fx) = run(state, vec![Event::Token("y".into()), Event::Done { action: Some(cmd.clone()) }]);
+        log.push_str(&format!("{s:?}\n{fx:?}\n{:?}\n{}\n", cmd.detail(), cmd.describe()));
+        let echo = PcAction::Run { cmd: format!("echo {}", "{{secret:1}}"), cwd: Some("/tmp".into()), why: None, password: None };
+        let report = crate::exec::run(&echo, &vault, &std::sync::atomic::AtomicBool::new(false));
+        let (s, fx) = run(s, vec![Event::Permit(Permit::Once), Event::Ran(report)]);
+        log.push_str(&format!("{s:?}\n{fx:?}\n"));
+        let cfg = crate::model::ModelConfig { base_url: "x".into(), model: "m".into(), key_var: "K".into(), key: "k".into() };
+        let body = crate::model::request_body(&cfg, s.turns(), 100, 100).unwrap().to_string();
+        assert!(body.contains("{{secret:1}}") && body.contains("••••"), "{body}");
+        for (what, text) in [("history", &body), ("logs", &log)] {
+            assert!(!text.contains(PW) && !text.contains("s3cr3t"), "the secret leaked into the {what}");
+        }
+        // The permission card shows it masked and says the password is used.
+        let (label, code) = cmd.detail().unwrap();
+        assert!(label.ends_with("uses your password") && code == "$ sudo -k true");
+    }
+
+    #[test]
+    fn secrets_are_forgotten_when_the_task_ends() {
+        let (s, _) = run(asking(ValueKind::Secret, &[]), typed("pw"));
+        let (s, _) = run(s, vec![Event::Key(Key::Enter), Event::Token("done".into()), done()]);
+        // The daemon forgets the vault whenever there is no task.
+        assert!(matches!(s, State::Showing { .. }) && s.task().is_none());
     }
 
     /// A conversation with one answer on screen.
@@ -904,7 +1112,7 @@ mod tests {
     }
 
     fn run_cmd() -> PcAction {
-        PcAction::Run { cmd: "ls".into(), cwd: None, why: None }
+        PcAction::Run { cmd: "ls".into(), cwd: None, why: None, password: None }
     }
 
     /// A reply that plans `run_command`, waiting on the permission card.

@@ -1,7 +1,7 @@
 //! Commands and file writes the model asks for (after the user allows them).
 //! They run on a worker thread; the report goes back to the model as text.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +9,7 @@ use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use crate::actions::{checked_path, PcAction};
+use crate::secret::{Prepared, Vault};
 
 /// A command is killed after this long.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
@@ -31,16 +32,21 @@ pub fn truncate(s: &str, max: usize) -> String {
     format!("{head}\n… ({} characters cut) …\n{tail}", n - 2 * half)
 }
 
-/// Run a `Run` or `WriteFile` action; returns the report for the model.
-pub fn run(action: &PcAction, cancel: &AtomicBool) -> String {
-    match action {
-        PcAction::Run { cmd, cwd, .. } => run_command(cmd, cwd.as_deref(), cancel, TIMEOUT),
-        PcAction::WriteFile { path, content, .. } => match write_file(path, content) {
+/// Run a `Run` or `WriteFile` action, with the task's secrets put in for
+/// their handles; returns the report for the model, secrets masked.
+pub fn run(action: &PcAction, vault: &Vault, cancel: &AtomicBool) -> String {
+    let report = match action {
+        PcAction::Run { cmd, cwd, password, .. } => match vault.prepare(cmd, password.as_deref()) {
+            Ok(p) => run_prepared(cmd, &p, cwd.as_deref(), cancel, TIMEOUT),
+            Err(e) => format!("Ran: {cmd}\nexit -1\n{e}"),
+        },
+        PcAction::WriteFile { path, content, .. } => match vault.substitute(content).and_then(|c| write_file(path, c.expose())) {
             Ok(p) => format!("Wrote {p} ({} bytes)", content.len()),
             Err(e) => format!("Writing {path} failed: {e}"),
         },
         other => format!("{} cannot run as a command", other.describe()),
-    }
+    };
+    vault.redact(&report)
 }
 
 fn write_file(path: &str, content: &str) -> Result<String, String> {
@@ -55,25 +61,44 @@ fn write_file(path: &str, content: &str) -> Result<String, String> {
 /// `sh -c cmd` with stdout and stderr captured; killed (with its process
 /// group) when `cancel` is set or after `timeout`.
 pub fn run_command(cmd: &str, cwd: Option<&str>, cancel: &AtomicBool, timeout: Duration) -> String {
+    let plain = Prepared { script: cmd.to_owned(), env: Vec::new(), stdin: None };
+    run_prepared(cmd, &plain, cwd, cancel, timeout)
+}
+
+/// The process for `p`: `sh -c script`, secrets only in its environment
+/// and on its stdin, never in argv.
+pub fn command(p: &Prepared, dir: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.arg("-c")
+        .arg(&p.script)
+        .current_dir(dir)
+        .stdin(if p.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    for (var, secret) in &p.env {
+        c.env(var, secret.expose());
+    }
+    c
+}
+
+/// Run `p`; the report names `shown` (the command with handles, never values).
+fn run_prepared(shown: &str, p: &Prepared, cwd: Option<&str>, cancel: &AtomicBool, timeout: Duration) -> String {
+    let cmd = shown;
     let home = home();
     let dir = match cwd {
         Some("~") => home.clone(),
         Some(c) => c.strip_prefix("~/").map_or_else(|| c.to_owned(), |rest| format!("{home}/{rest}")),
         None => home,
     };
-    let child = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn();
-    let mut child = match child {
+    let mut child = match command(p, &dir).spawn() {
         Ok(c) => c,
         Err(e) => return format!("Ran: {cmd}\nexit -1\ncould not start it in {dir}: {e}"),
     };
+    if let (Some(secret), Some(mut stdin)) = (&p.stdin, child.stdin.take()) {
+        // A command that exits without reading closes the pipe: not an error.
+        let _ = stdin.write_all(secret.expose().as_bytes());
+    }
     let (tx, rx) = channel();
     for (i, pipe) in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)]
         .into_iter()
@@ -164,10 +189,50 @@ mod tests {
     fn files_are_written_under_tmp_with_parents() {
         let dir = format!("/tmp/weaver-exec-test-{}", std::process::id());
         let path = format!("{dir}/a/b.txt");
-        let r = run(&PcAction::WriteFile { path: path.clone(), content: "hey".into(), why: None }, &AtomicBool::new(false));
+        let r = run(&PcAction::WriteFile { path: path.clone(), content: "hey".into(), why: None }, &Vault::default(), &AtomicBool::new(false));
         assert_eq!(r, format!("Wrote {path} (3 bytes)"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hey");
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(run(&PcAction::WriteFile { path: "/etc/x".into(), content: String::new(), why: None }, &AtomicBool::new(false)).contains("failed"));
+        assert!(run(&PcAction::WriteFile { path: "/etc/x".into(), content: String::new(), why: None }, &Vault::default(), &AtomicBool::new(false)).contains("failed"));
+    }
+
+    fn vault() -> Vault {
+        let mut v = Vault::default();
+        v.keep(1, crate::secret::Secret::of("hunter2"));
+        v
+    }
+
+    #[test]
+    fn secrets_reach_the_command_but_never_argv_or_the_report() {
+        let v = vault();
+        // The value arrives through the environment and is masked in the output.
+        let echo = PcAction::Run { cmd: "echo got {{secret:1}}".into(), cwd: Some("/tmp".into()), why: None, password: None };
+        assert_eq!(run(&echo, &v, &AtomicBool::new(false)), "Ran: echo got {{secret:1}}\nexit 0\ngot ••••");
+        let p = v.prepare("echo {{secret:1}}", None).unwrap();
+        let c = command(&p, "/tmp");
+        let argv: Vec<_> = std::iter::once(c.get_program()).chain(c.get_args()).map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(argv, ["sh", "-c", "echo \"$WEAVER_SECRET_1\""]);
+        assert!(c.get_envs().any(|(k, v)| k == "WEAVER_SECRET_1" && v.is_some_and(|v| v == "hunter2")));
+        // sudo reads it on stdin: `sudo -S -p ''` and nothing secret in argv.
+        let p = v.prepare("sudo apt update", Some("{{secret:1}}")).unwrap();
+        let c = command(&p, "/tmp");
+        let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["-c", "sudo -S -p '' apt update"]);
+        assert!(!args.iter().any(|a| a.contains("hunter2")) && c.get_envs().next().is_none());
+        // The stdin plumbing, with a stand-in that reads it like sudo does.
+        let stand_in = Prepared { script: "read pw; echo ${#pw}".into(), env: Vec::new(), stdin: p.stdin.clone() };
+        assert_eq!(run_prepared("x", &stand_in, Some("/tmp"), &AtomicBool::new(false), TIMEOUT), "Ran: x\nexit 0\n7");
+        // A handle the user never gave fails before anything runs.
+        let bad = PcAction::Run { cmd: "echo {{secret:2}}".into(), cwd: None, why: None, password: None };
+        assert!(run(&bad, &v, &AtomicBool::new(false)).contains("not a value the user gave"));
+    }
+
+    #[test]
+    fn file_writes_get_the_value() {
+        let path = format!("/tmp/weaver-exec-secret-{}.txt", std::process::id());
+        let w = PcAction::WriteFile { path: path.clone(), content: "token={{secret:1}}".into(), why: None };
+        assert_eq!(run(&w, &vault(), &AtomicBool::new(false)), format!("Wrote {path} (18 bytes)"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "token=hunter2");
+        std::fs::remove_file(path).unwrap();
     }
 }

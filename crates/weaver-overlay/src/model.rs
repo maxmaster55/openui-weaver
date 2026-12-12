@@ -78,7 +78,11 @@ parts side by side with `Stack([...], \"row\")` (columns of small `Card([...], \
 forecast), instead of one tall column. Never put source code, JSON or OpenUI Lang in visible text.\n\n\
 Buttons continue the conversation: `Button(\"I did it, what next?\", @ToAssistant(\"I did it, what next?\"))`.\n\n\
 Tools, each a statement `name = Mutation(\"tool\", {{args}})`:\n\
-- run_command {{cmd: string, why: string, cwd?: string}}: `why` is a short plain-language reason the user reads first (\"Fetch the weather for Cairo\"); runs `sh -c cmd` (default cwd ~, 120 s limit); you get `Ran: cmd`, the exit code and output\n\
+- run_command {{cmd: string, why: string, cwd?: string, password?: string}}: `why` is a short plain-language reason the user reads first (\"Fetch the weather for Cairo\"); runs `sh -c cmd` (default cwd ~, 120 s limit); you get `Ran: cmd`, the exit code and output; `password` is a secret handle, only for a cmd that starts with sudo (sudo reads it on stdin)\n\
+- ask_value {{label: string, kind: \"text\" | \"number\" | \"secret\" | \"choice\", choices?: [string], hint?: string}}: ask the user \
+for a value you need (a name, an amount, a pick among choices). Use kind \"secret\" for passwords, tokens and keys: you never \
+see a secret, you get a handle like {{{{secret:1}}}} to put where the value goes (in cmd, or as `password`). Never ask for a \
+secret in chat.\n\
 - write_file {{path: string, content: string, why: string}}: creates parent folders; ~ and /tmp only\n\
 - look_at_screen {{}}: capture the screen and see it next turn (no permission needed)\n\
 - paste_text {{text: string, terminal?: boolean}}: types text into the focused window (clipboard + Ctrl+V; terminal: true uses Ctrl+Shift+V)\n\

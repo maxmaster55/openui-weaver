@@ -62,6 +62,10 @@ pub enum Card {
     /// Asking before a PC action runs: what will happen, in plain words.
     /// `detail` is the exact command or file (a label and a code block).
     Permit { action: String, detail: Option<(String, String)>, always: String },
+    /// The model asks the user for a value. `value` is what the field shows
+    /// (one `•` per character for a secret, never the secret itself);
+    /// `choices` become buttons instead of a field.
+    Ask { label: String, hint: Option<String>, secret: bool, value: String, choices: Vec<String> },
     /// Something failed. `retry` is the question to ask again, if any;
     /// `details` shows the raw `message` under the friendly words.
     Error { message: String, retry: Option<String>, details: bool },
@@ -230,6 +234,30 @@ impl Card {
                 control_stmt("always", actions::ALLOW_ALWAYS),
                 control_stmt("deny", actions::DENY),
             )),
+            Card::Ask { label, hint: note, secret, value, choices } => {
+                let sub = if *secret { "Kept private: the assistant never sees it" } else { "The assistant needs this to go on" };
+                let mut items = vec![format!("CardHeader({}, {})", lit(label), lit(sub))];
+                if let Some(n) = note {
+                    items.push(hint(n));
+                }
+                if choices.is_empty() {
+                    let kind = if *secret { "password" } else { "text" };
+                    items.push(format!("Input(\"value\", {}, {}, null, {})", lit(note.as_deref().unwrap_or("")), lit(kind), lit(value)));
+                    items.push(hint("Enter to send · Esc to skip"));
+                } else {
+                    let buttons: Vec<String> = choices
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let style = if i == 0 { "primary" } else { "secondary" };
+                            format!("Button({}, Action([@ToAssistant({})]), {})", lit(c), lit(c), lit(style))
+                        })
+                        .collect();
+                    items.push(format!("Buttons([{}])", buttons.join(", ")));
+                    items.push(hint("Esc to skip"));
+                }
+                Some(format!("root = Card([{}])", items.join(", ")))
+            }
             Card::Error { message, retry, details } => {
                 let e = friendly(message);
                 let retry = retry.as_deref().filter(|q| !q.trim().is_empty());

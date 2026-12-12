@@ -97,7 +97,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wo-perm-{}", std::process::id()));
         let path = dir.join("always-allow");
         let _ = std::fs::remove_dir_all(&dir);
-        let run = PcAction::Run { cmd: "ls".into(), cwd: None, why: None };
+        let run = PcAction::Run { cmd: "ls".into(), cwd: None, why: None, password: None };
         let click = PcAction::OpenUrl("https://example.com".into());
         let mut p = Permissions::load(&path);
         assert!(!p.allows(&run));

@@ -74,6 +74,27 @@ All of this is one critically damped spring (~0.3 s, no bounce).
 - `weaver-overlay render --card ball --screenshot shot.png --reply cmd.txt --out frames/`
   renders the collapse → fly → return sequence without a display.
 
+## Asking for values
+
+The model can call `ask_value {label, kind: text|number|secret|choice, choices?, hint?}`.
+The ball comes back as an input card that takes the keyboard; Enter sends, Esc skips.
+A `choice` shows one button per choice. A `number` must parse before Enter sends it.
+
+Secrets (`kind: "secret"`) never reach the model:
+
+- The field shows one `•` per character. The typed value lives only in `secret::Secret`,
+  a byte buffer reserved up front (no reallocation copies) and zeroed on drop. Its `Debug` prints `••••`.
+- The model gets a handle, `{{secret:1}}`, and puts it where the value goes.
+  The executor substitutes the value at run time:
+  - in `run_command`, the handle becomes `"$WEAVER_SECRET_1"`, set only in the child's environment and never on argv;
+  - in `write_file`, it becomes the file content.
+  - Command output is masked (`••••`) before the model reads it.
+- When `run_command` starts with `sudo` and has `password: "{{secret:n}}"`, the command runs as
+  `sudo -S -p '' …` and the password goes on stdin. The permission card says "uses your password".
+  Such a command always asks for permission, even when commands are "always allowed".
+- Permission cards show handles as `••••`. Secrets are dropped (zeroed) as soon as the task ends.
+- Preview with `render --card secret|ask|choice|sudo`.
+
 ## Where it runs
 
 | Desktop | Status | Notes |

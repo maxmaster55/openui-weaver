@@ -35,11 +35,32 @@ fn own_card(kind: &str, text: &str, question: &str) -> Result<Card, String> {
     Ok(match kind {
         "prompt" => Card::Prompt { input: text.to_owned(), question: None, selection: false },
         "permit" => {
-            let action = crate::actions::PcAction::Run { cmd: text.to_owned(), cwd: None, why: None };
+            let action = crate::actions::PcAction::Run { cmd: text.to_owned(), cwd: None, why: None, password: None };
             Card::Permit { action: action.describe(), detail: action.detail(), always: action.always_label().into() }
         }
         "error" => Card::Error { message: text.to_owned(), retry: Some(question.to_owned()), details: false },
-        other => return Err(format!("--card {other}: expected prompt, permit, error or ball")),
+        // The input card; the reply file is the label. `secret` shows a
+        // masked field with 8 characters typed, `sudo` the permission card
+        // of a command that uses the password.
+        "ask" => Card::Ask { label: text.to_owned(), hint: Some("e.g. 3".into()), secret: false, value: "3".into(), choices: vec![] },
+        "secret" => Card::Ask { label: text.to_owned(), hint: None, secret: true, value: "•".repeat(8), choices: vec![] },
+        "choice" => Card::Ask {
+            label: text.to_owned(),
+            hint: None,
+            secret: false,
+            value: String::new(),
+            choices: vec!["Stable".into(), "Beta".into(), "Nightly".into()],
+        },
+        "sudo" => {
+            let action = crate::actions::PcAction::Run {
+                cmd: text.to_owned(),
+                cwd: None,
+                why: None,
+                password: Some(crate::secret::handle(1)),
+            };
+            Card::Permit { action: action.describe(), detail: action.detail(), always: action.always_label().into() }
+        }
+        other => return Err(format!("--card {other}: expected prompt, permit, error, ask, secret, choice, sudo or ball")),
     })
 }
 

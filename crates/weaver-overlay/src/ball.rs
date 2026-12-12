@@ -123,7 +123,7 @@ pub fn orb_for(action: &PcAction) -> OrbState {
         PcAction::OpenUrl(_) => OrbState::Searching,
         PcAction::Run { cmd, .. } if fetches(cmd) => OrbState::Searching,
         PcAction::Run { .. } | PcAction::WriteFile { .. } => OrbState::Working,
-        PcAction::LookAtScreen => OrbState::Listening,
+        PcAction::LookAtScreen | PcAction::Ask(_) => OrbState::Listening,
     }
 }
 
@@ -140,7 +140,11 @@ fn fetches(cmd: &str) -> bool {
 pub fn activity(state: &State, reply_drawn: bool) -> Activity {
     match state {
         State::Idle { .. } | State::Dismissing { .. } => Activity::Hidden,
-        State::Interacting { .. } | State::Showing { .. } | State::Permitting { .. } | State::Error { .. } => {
+        State::Interacting { .. }
+        | State::Showing { .. }
+        | State::Permitting { .. }
+        | State::Answering { .. }
+        | State::Error { .. } => {
             Activity::NeedsUser
         }
         State::Capturing { .. } => Activity::Busy(OrbState::Listening),
@@ -327,11 +331,11 @@ mod tests {
     }
 
     fn task() -> Task {
-        Task { steps: 1, consent: Consent::PerAction, doing: String::new() }
+        Task { steps: 1, consent: Consent::PerAction, doing: String::new(), secrets: 0 }
     }
 
     fn run(cmd: &str) -> PcAction {
-        PcAction::Run { cmd: cmd.into(), cwd: None, why: None }
+        PcAction::Run { cmd: cmd.into(), cwd: None, why: None, password: None }
     }
 
     #[test]
