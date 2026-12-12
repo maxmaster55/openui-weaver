@@ -25,6 +25,7 @@ use crate::focus::{Focus, FocusEvent};
 use crate::secret::Vault;
 use crate::machine::{reduce, Effect, Event, Key, Keyboard, Shot, State, Turn};
 use crate::model::{self, ModelConfig};
+use crate::pins::{self, PinHit, Pins};
 use crate::source::UiSource;
 use crate::view::{Card, Press, View};
 
@@ -167,6 +168,12 @@ pub struct Daemon {
     ball_pin: Option<(f64, f64)>,
     /// The latest capture this conversation took, to place the ball by.
     last_shot: Option<Shot>,
+    /// The overlay is mapped while idle, for the pins alone.
+    pins_up: bool,
+    /// The finished reply's text, for the Pin pill.
+    reply_text: Option<String>,
+    /// The reply declared `$pin = true`: pin it once it shows.
+    auto_pin: bool,
 }
 
 impl Drop for Daemon {
@@ -206,6 +213,11 @@ impl Daemon {
         wake_rx.set_nonblocking(true).map_err(|e| e.to_string())?;
         let mut view = View::new(w, h);
         view.pin_card(drag::load());
+        let (saved, errors) = Pins::load(Pins::default_dir());
+        for e in errors {
+            eprintln!("weaver-overlay: pin not restored: {e}");
+        }
+        view.pins = saved;
         Ok(Daemon {
             view,
             backend,
@@ -233,6 +245,9 @@ impl Daemon {
             last_click: None,
             ball_pin: None,
             last_shot: None,
+            pins_up: false,
+            reply_text: None,
+            auto_pin: false,
         })
     }
 
@@ -252,10 +267,11 @@ impl Daemon {
     pub fn run(&mut self) -> Result<(), String> {
         let frame = Duration::from_micros(16_667);
         let mut last = Instant::now();
+        self.sync_pins()?;
         while !self.quit {
             self.backend.flush()?;
             // Busy and not yet a ball: wake to collapse it on time.
-            let animating = self.state.on_screen() && (self.dirty || self.ball.deadline().is_some());
+            let animating = (self.state.on_screen() || self.pins_up) && (self.dirty || self.ball.deadline().is_some());
             let timeout = animating.then_some(Timespec {
                 tv_sec: 0,
                 tv_nsec: frame.as_nanos() as i64,
@@ -336,11 +352,17 @@ impl Daemon {
     }
 
     fn on_input(&mut self, input: Input) -> Result<(), String> {
+        // A click outside the overlay takes the keyboard back from a pin.
+        if matches!(input, Input::Elsewhere) && self.view.pins.focused().is_some() {
+            self.view.pins.focus(None);
+            self.sync_keyboard()?;
+        }
         match input {
             Input::Hotkey => self.engage(FocusEvent::Hotkey).event(Event::Trigger {
                 question: None,
                 now: Instant::now(),
             }),
+            Input::Key(k) if self.view.pins.focused().is_some() => self.on_pin_key(k),
             // Keys only count while the card has the user's attention.
             Input::Key(_) if self.focus == Focus::Away => Ok(()),
             Input::Key(k) => self.event(Event::Key(k)),
@@ -361,19 +383,29 @@ impl Daemon {
                 let boxed = match d.target {
                     Target::Card => self.view.card_box(),
                     Target::Ball => self.view.ball_box(),
+                    Target::Pin(id) => self.view.pins.get(id).map(|p| (p.at, (p.rect().w, p.rect().h))),
                 };
                 let Some((_, size)) = boxed else { return Ok(()) };
-                match d.to((x, y), size, self.view.screen()) {
-                    Some(at) if d.target == Target::Card => self.view.pin_card(Some(at)),
-                    Some(at) => self.view.move_ball(at),
-                    None => return Ok(()),
+                let Some(at) = d.to((x, y), size, self.view.screen()) else { return Ok(()) };
+                match d.target {
+                    Target::Card => self.view.pin_card(Some(at)),
+                    Target::Ball => self.view.move_ball(at),
+                    Target::Pin(id) => self.view.pins.move_to(id, at),
                 }
                 self.dirty = true;
                 Ok(())
             }
             Input::Release => {
-                self.view.release_panel();
+                if let Some(id) = self.view.release_panel() {
+                    self.save_pin(id);
+                }
                 match self.drag.take() {
+                    Some(d) if matches!(d.target, Target::Pin(_)) => {
+                        if let (true, Target::Pin(id)) = (d.moved(), d.target) {
+                            self.save_pin(id);
+                        }
+                        Ok(())
+                    }
                     Some(d) if d.moved() && d.target == Target::Card => drag::save(self.view.card_box().map(|b| b.0)),
                     Some(d) if d.moved() => {
                         self.ball_pin = self.view.ball_box().map(|b| b.0);
@@ -392,7 +424,7 @@ impl Daemon {
             }
             Input::Press { x, y } => match self.view.press_at(x, y).inspect(|p| {
                 // Any click on the card (or the orb) brings the keyboard back.
-                if !matches!(p, Press::Outside) {
+                if !matches!(p, Press::Outside | Press::Pin | Press::Pinned { .. }) {
                     self.focus = self.focus.on(FocusEvent::CardClicked);
                     self.view.set_dimmed(false);
                 }
@@ -429,8 +461,24 @@ impl Daemon {
                     Ok(())
                 }
                 Ok(Press::Outside) => {
+                    self.sync_keyboard()?;
                     self.dirty = true;
                     Ok(())
+                }
+                Ok(Press::Pin) => self.pin_now(),
+                Ok(Press::Pinned { id, hit }) => {
+                    match hit {
+                        PinHit::Close => {
+                            if let Err(e) = self.view.pins.close(id) {
+                                eprintln!("weaver-overlay: {e}");
+                            }
+                        }
+                        PinHit::Grip => self.drag = self.view.pins.get(id).map(|p| Drag::start(Target::Pin(id), (x, y), p.at)),
+                        PinHit::Body => {}
+                    }
+                    self.sync_keyboard()?;
+                    self.dirty = true;
+                    self.sync_pins()
                 }
                 Err(e) => self.event(Event::Fail(e)),
             },
@@ -470,6 +518,7 @@ impl Daemon {
         let Some(source) = self.source.take() else {
             return Ok(None);
         };
+        self.reply_text = Some(source.text().to_owned());
         let result = source
             .finish()
             .map_err(|e| format!("the model's reply is not valid OpenUI Lang: {e}"))?;
@@ -518,6 +567,7 @@ impl Daemon {
                 continue;
             }
             self.sync_view()?;
+            self.sync_pins()?;
         }
         Ok(())
     }
@@ -536,10 +586,12 @@ impl Daemon {
     /// whether the overlay was mapped before the transition that asked for it.
     fn run_effect(&mut self, effect: Effect, was_shown: bool) -> Result<Option<Event>, String> {
         match effect {
+            // Pins go too: they never reach a screenshot or the agent's clicks.
             Effect::HideOverlay => {
-                if was_shown {
+                if was_shown || self.pins_up {
                     self.backend.hide()?;
                     self.view.forget_frame();
+                    self.pins_up = false;
                 }
                 Ok(None)
             }
@@ -860,11 +912,12 @@ impl Daemon {
             State::Showing { .. } => match self.finished.take() {
                 Some(result) => {
                     self.shown_reply = Some(result.clone());
-                    self.view.show_reply(result, true)
+                    self.auto_pin = self.reply_text.as_deref().is_some_and(pins::declares_pin);
+                    self.view.show_reply(result, true).map(|()| self.offer_pin())
                 }
                 None if matches!(self.view.card(), Card::Permit { .. }) => {
                     match self.shown_reply.clone() {
-                        Some(result) => self.view.show_reply(result, true),
+                        Some(result) => self.view.show_reply(result, true).map(|()| self.offer_pin()),
                         None => Ok(()),
                     }
                 }
@@ -884,8 +937,11 @@ impl Daemon {
     }
 
     fn tick(&mut self, dt: f64) -> Result<(), String> {
-        if !self.state.on_screen() {
+        if !self.state.on_screen() && !self.pins_up {
             return Ok(());
+        }
+        if std::mem::take(&mut self.auto_pin) && matches!(self.state, State::Showing { .. }) {
+            self.pin_now()?;
         }
         // The collapse delay runs out between events.
         if self.ball.deadline().is_some() {
@@ -910,6 +966,88 @@ impl Daemon {
         self.present()?;
         self.dirty = moving;
         Ok(())
+    }
+
+    /// Idle with pins: keep the overlay up for them alone (click-through
+    /// elsewhere, no keyboard until one is clicked). Otherwise the state
+    /// machine maps and unmaps it.
+    fn sync_pins(&mut self) -> Result<(), String> {
+        let idle = matches!(self.state, State::Idle { .. });
+        let want = idle && !self.view.pins.is_empty();
+        if want && !self.pins_up {
+            self.backend.show(self.pin_keyboard())?;
+            self.dirty = true;
+        } else if idle && !want && self.pins_up {
+            self.backend.hide()?;
+            self.view.forget_frame();
+        }
+        self.pins_up = want;
+        Ok(())
+    }
+
+    /// A clicked pin holds the keyboard, as a clicked card does.
+    fn pin_keyboard(&self) -> Keyboard {
+        match self.view.pins.focused() {
+            Some(_) => Focus::Clicked.keyboard(Keyboard::OnDemand),
+            None => Keyboard::Passive,
+        }
+    }
+
+    /// Give the backend the keyboard that pin focus and the state allow.
+    fn sync_keyboard(&mut self) -> Result<(), String> {
+        match (self.view.pins.focused(), self.state.on_screen()) {
+            (Some(_), _) => self.backend.show(self.pin_keyboard()),
+            (None, true) if self.ball.collapsed() => self.backend.show(Keyboard::Passive),
+            (None, true) => self.show(),
+            (None, false) if self.pins_up => self.backend.show(Keyboard::Passive),
+            (None, false) => Ok(()),
+        }
+    }
+
+    fn on_pin_key(&mut self, key: Key) -> Result<(), String> {
+        use openui_native::Key as W;
+        let keys: Vec<W> = match key {
+            Key::Escape => {
+                self.view.pins.focus(None);
+                return self.sync_keyboard();
+            }
+            Key::Enter => vec![W::Enter],
+            Key::Char(c) => vec![W::Char(c)],
+            Key::Edit(crate::edit::Edit::Insert(text)) => text.chars().map(W::Char).collect(),
+            Key::Edit(crate::edit::Edit::Backspace { .. }) => vec![W::Backspace],
+            _ => return Ok(()),
+        };
+        let mut id = None;
+        for k in keys {
+            id = self.view.pin_key(k);
+        }
+        if let Some(id) = id {
+            self.save_pin(id);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn save_pin(&self, id: u64) {
+        if let Err(e) = self.view.pins.save(id) {
+            eprintln!("weaver-overlay: {e}");
+        }
+    }
+
+    fn offer_pin(&mut self) {
+        if let Some(text) = self.reply_text.clone() {
+            self.view.offer_pin(text);
+        }
+    }
+
+    /// The finished reply becomes a pin and its card goes.
+    fn pin_now(&mut self) -> Result<(), String> {
+        if self.view.pin_reply()?.is_none() {
+            return Ok(());
+        }
+        self.reply_text = None;
+        self.dirty = true;
+        self.event(Event::Key(Key::Escape))
     }
 
     fn present(&mut self) -> Result<(), String> {

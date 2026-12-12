@@ -114,6 +114,25 @@ A widget's components share its `$vars` and update live:
 Only a reply that reads `$t` ticks every frame (`Surface::animated`). Otherwise frames come only from input or state changes.
 Example: `crates/openui-native/tests/cases/canvas.oui` (golden `tests/golden/canvas.png`).
 
+## Pinned widgets
+
+A finished reply card shows a **Pin** pill under it. Pressing it turns the reply into a pin: the
+widget, with what the user already set, stays where the card was, and the card goes. A reply can ask
+for this itself with a `$pin = true` statement (it is pinned as soon as it shows).
+
+- Each pin has a header pill: drag it by the grip (the same 4 px threshold as the card, kept on
+  screen), close it with the ×. A pin stays until it is closed, across tasks and restarts.
+- Pins are saved as `$XDG_CONFIG_HOME/weaver-overlay/pins/pin-<id>.json` (source, position, width
+  and the `$var`s the user changed); the daemon restores them on start. The × deletes the file. A
+  file that no longer parses is reported and left alone.
+- While idle the overlay stays mapped for the pins only: its input region is the pins, so the rest
+  of the screen is click-through, and it takes no keyboard. Clicking a pin gives it the keyboard;
+  Esc or a click elsewhere hands it back.
+- A pin redraws only on input or while it animates (`$t`); a static pin costs no frames.
+- When the agent captures or acts, the whole overlay hides, pins included, so pins never show up in
+  screenshots and are never clicked by the agent. Buttons inside a pin do nothing (its task is over).
+- `weaver-overlay render --card pins` draws a reply with its Pin pill beside two pins.
+
 ## Where it runs
 
 | Desktop | Status | Notes |

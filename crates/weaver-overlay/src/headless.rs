@@ -25,7 +25,8 @@ pub struct RenderOptions {
     /// reply file is the failure message); or `ball`: the thinking card
     /// collapses into the smart ball, flies to the least busy corner of the
     /// screenshot and comes back as the permission card (reply file = the
-    /// command).
+    /// command). `pins`: the reply plays as usual and ends with its Pin
+    /// pill, beside two pinned widgets (a slider-driven dial and a note).
     pub card: Option<String>,
 }
 
@@ -62,6 +63,18 @@ fn own_card(kind: &str, text: &str, question: &str) -> Result<Card, String> {
         }
         other => return Err(format!("--card {other}: expected prompt, permit, error, ask, secret, choice, sudo or ball")),
     })
+}
+
+/// Two pins for `--card pins`: a dial a slider sizes, and a static note.
+fn demo_pins(view: &mut View) -> Result<(), String> {
+    const DIAL: &str = "$r = 34\nroot = Stack([Slider(\"r\", \"continuous\", 10, 52, 1, null, \"Radius\", null, $r), Canvas([Circle(130, 60, 54, \"surface\"), Circle(130, 60, $r, \"chart2\")], 260, 120)])";
+    const NOTE: &str = "root = Stack([TextContent(\"Standup at 10:30\", \"large-heavy\"), TextContent(\"Bring the release notes\")])";
+    let (w, _) = view.screen();
+    for (source, at) in [(DIAL, (w - 340.0, 48.0)), (NOTE, (w - 340.0, 320.0))] {
+        let pin = crate::pins::Pin::build(0, source.to_owned(), at, 300.0, vec![])?;
+        view.pins.add(pin.source, pin.at, pin.surface)?;
+    }
+    Ok(())
 }
 
 pub fn load_png(path: &Path) -> Result<Pixmap, String> {
@@ -120,7 +133,7 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
         }
         return Ok(n);
     }
-    if let Some(kind) = &opts.card {
+    if let Some(kind) = opts.card.as_deref().filter(|k| *k != "pins") {
         view.set(own_card(kind, &reply, &opts.question)?, vec![])?;
         for _ in 0..((opts.hold + 0.5) * opts.fps as f64) as u32 {
             view.advance(dt);
@@ -151,7 +164,13 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
     }
     // As live: a reply that cannot be drawn becomes the plain error card.
     match source.finish() {
-        Ok(result) => view.show_reply(result, true)?,
+        Ok(result) => {
+            view.show_reply(result, true)?;
+            if opts.card.as_deref() == Some("pins") {
+                view.offer_pin(reply.clone());
+                demo_pins(&mut view)?;
+            }
+        }
         Err(e) => {
             eprintln!("weaver-overlay: {e}");
             view.set(Card::Error { message: format!("the model's reply is not valid OpenUI Lang: {e}"), retry: Some(opts.question.clone()), details: false }, vec![])?
