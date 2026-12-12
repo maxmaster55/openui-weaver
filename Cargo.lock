@@ -1581,7 +1581,7 @@ dependencies = [
  "weaver-charts",
  "weaver-icons",
  "weaver-layout",
- "weaver-motion",
+ "weaver-motion 0.1.0 (git+https://github.com/maxmaster55/weave-motion)",
 ]
 
 [[package]]
@@ -2743,6 +2743,11 @@ version = "0.1.0"
 source = "git+https://github.com/maxmaster55/weaver-charts?rev=433d4fcf38c2b6d8ce566df641a8d2f5cea2655e#433d4fcf38c2b6d8ce566df641a8d2f5cea2655e"
 
 [[package]]
+name = "weaver-color"
+version = "0.1.0"
+source = "git+https://github.com/maxmaster55/weaver-color?rev=9daa544e6a44feb49c3402ebd934e827594c6ed9#9daa544e6a44feb49c3402ebd934e827594c6ed9"
+
+[[package]]
 name = "weaver-icons"
 version = "0.1.0"
 source = "git+https://github.com/maxmaster55/weaver-icons?rev=841ef1aefe275b92144481496b0f34a0b985709b#841ef1aefe275b92144481496b0f34a0b985709b"
@@ -2752,13 +2757,27 @@ name = "weaver-layout"
 version = "0.1.0"
 source = "git+https://github.com/maxmaster55/weaver-layout?rev=f4b341eb2a0421176962237cbd522ee484a8677e#f4b341eb2a0421176962237cbd522ee484a8677e"
 dependencies = [
- "weaver-motion",
+ "weaver-motion 0.1.0 (git+https://github.com/maxmaster55/weave-motion)",
 ]
 
 [[package]]
 name = "weaver-motion"
 version = "0.1.0"
+source = "git+https://github.com/maxmaster55/weave-motion?rev=8e54b4261915701fef4dbcd04cfafb8dc89b5a29#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
+
+[[package]]
+name = "weaver-motion"
+version = "0.1.0"
 source = "git+https://github.com/maxmaster55/weave-motion#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
+
+[[package]]
+name = "weaver-orbs"
+version = "0.1.0"
+source = "git+https://github.com/maxmaster55/weaver-orbs?rev=4cd72f1#4cd72f1ed6d7a79dff7483a99ef3b39d78a9d304"
+dependencies = [
+ "weaver-color",
+ "weaver-motion 0.1.0 (git+https://github.com/maxmaster55/weave-motion?rev=8e54b4261915701fef4dbcd04cfafb8dc89b5a29)",
+]
 
 [[package]]
 name = "weaver-overlay"
@@ -2774,7 +2793,8 @@ dependencies = [
  "ureq",
  "wayland-client",
  "wayland-protocols-wlr",
- "weaver-motion",
+ "weaver-motion 0.1.0 (git+https://github.com/maxmaster55/weave-motion)",
+ "weaver-orbs",
  "x11rb",
  "xkbcommon-dl",
 ]
