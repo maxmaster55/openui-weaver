@@ -14,6 +14,8 @@ pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 pub enum Target {
     Card,
     Ball,
+    /// A pinned widget, by id.
+    Pin(u64),
 }
 
 /// A press that may become a drag.

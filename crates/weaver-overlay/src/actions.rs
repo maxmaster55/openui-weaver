@@ -8,7 +8,7 @@ use openui_lang::value::Value;
 
 /// The tools the model can name in `Mutation(tool, args)`.
 pub const TOOLS: &[&str] =
-    &["paste_text", "press_keys", "click", "scroll", "open_url", "run_command", "write_file", "look_at_screen"];
+    &["paste_text", "press_keys", "click", "scroll", "open_url", "run_command", "write_file", "look_at_screen", "ask_value"];
 
 /// The overlay's own controls (permission and prompt cards). Never accepted
 /// from a model reply.
@@ -29,6 +29,26 @@ pub enum MouseButton {
     Right,
 }
 
+/// What kind of answer [`PcAction::Ask`] wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueKind {
+    Text,
+    Number,
+    /// Typed masked; the model only ever gets a handle (see [`crate::secret`]).
+    Secret,
+    /// One of `choices`, picked with a button.
+    Choice,
+}
+
+/// A value the model asks the user for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub label: String,
+    pub kind: ValueKind,
+    pub choices: Vec<String>,
+    pub hint: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PcAction {
     /// Put `text` on the clipboard and paste it (Ctrl+V, or Ctrl+Shift+V in a terminal).
@@ -42,11 +62,14 @@ pub enum PcAction {
     OpenUrl(String),
     /// `sh -c cmd` in `cwd` (default `$HOME`); not a desktop action.
     /// `why` is the model's one-line, plain-language reason ("Fetch the weather").
-    Run { cmd: String, cwd: Option<String>, why: Option<String> },
+    /// `password` is a secret handle a `sudo` command reads on stdin.
+    Run { cmd: String, cwd: Option<String>, why: Option<String>, password: Option<String> },
     /// Write `content` to `path` (already expanded and checked by [`checked_path`]).
     WriteFile { path: String, content: String, why: Option<String> },
     /// Capture the screen and send it with the next turn. Read-only: needs no permission.
     LookAtScreen,
+    /// Ask the user for a value on the input card. Needs no permission.
+    Ask(Question),
 }
 
 /// `~` expanded and the result kept under `$HOME` or `/tmp`.
@@ -129,6 +152,7 @@ impl PcAction {
                 cmd: text(tool, args, "cmd")?,
                 cwd: field(args, "cwd").map(|_| text(tool, args, "cwd")).transpose()?,
                 why: why(args),
+                password: field(args, "password").map(|_| password(args)).transpose()?,
             }),
             "write_file" => Ok(PcAction::WriteFile {
                 path: checked_path(&text(tool, args, "path")?, &home())?,
@@ -139,6 +163,31 @@ impl PcAction {
                 why: why(args),
             }),
             "look_at_screen" => Ok(PcAction::LookAtScreen),
+            "ask_value" => {
+                let kind = match field(args, "kind").map(|k| k.as_str()) {
+                    None | Some(Some("text")) => ValueKind::Text,
+                    Some(Some("number")) => ValueKind::Number,
+                    Some(Some("secret")) => ValueKind::Secret,
+                    Some(Some("choice")) => ValueKind::Choice,
+                    Some(other) => {
+                        return Err(format!("ask_value: `kind` must be text, number, secret or choice, got {other:?}"))
+                    }
+                };
+                let choices = match field(args, "choices") {
+                    None => Vec::new(),
+                    Some(Value::Arr(items)) => items
+                        .iter()
+                        .map(|c| c.as_str().filter(|c| !c.trim().is_empty()).map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("ask_value: `choices` must be non-empty strings")?,
+                    Some(other) => return Err(format!("ask_value: `choices` must be a list, got {other:?}")),
+                };
+                if (kind == ValueKind::Choice) == choices.is_empty() {
+                    return Err("ask_value: `choices` goes with kind \"choice\", and only with it".into());
+                }
+                let hint = field(args, "hint").map(|_| text(tool, args, "hint")).transpose()?;
+                Ok(PcAction::Ask(Question { label: first_line(&text(tool, args, "label")?, 90), kind, choices, hint }))
+            }
             other => Err(format!("unknown PC action `{other}` (the tools are {})", TOOLS.join(", "))),
         }
     }
@@ -154,6 +203,7 @@ impl PcAction {
             PcAction::Run { .. } => "run_command",
             PcAction::WriteFile { .. } => "write_file",
             PcAction::LookAtScreen => "look_at_screen",
+            PcAction::Ask(_) => "ask_value",
         }
     }
 
@@ -167,7 +217,7 @@ impl PcAction {
             PcAction::OpenUrl(_) => "Always allow opening links",
             PcAction::Run { .. } => "Always allow commands",
             PcAction::WriteFile { .. } => "Always allow file writes",
-            PcAction::LookAtScreen => "Always allow",
+            PcAction::LookAtScreen | PcAction::Ask(_) => "Always allow",
         }
     }
 
@@ -175,6 +225,7 @@ impl PcAction {
     pub fn describe(&self) -> String {
         match self {
             PcAction::Paste { text, .. } => {
+                let text = &crate::secret::masked(text);
                 let short: String = text.chars().take(80).collect();
                 let more = if short.len() < text.len() { "…" } else { "" };
                 format!("Type \"{short}{more}\" into the focused window")
@@ -198,24 +249,30 @@ impl PcAction {
             PcAction::Run { cmd, .. } => explain_command(cmd),
             PcAction::WriteFile { path, .. } => format!("Save {}", file_name(path)),
             PcAction::LookAtScreen => "Looking at your screen…".into(),
+            PcAction::Ask(q) => format!("Asking you: {}", q.label),
         }
     }
 
     /// Whether it drives the desktop (so the overlay hides and the next turn gets a screenshot).
     pub fn is_gui(&self) -> bool {
-        !matches!(self, PcAction::Run { .. } | PcAction::WriteFile { .. } | PcAction::LookAtScreen)
+        !matches!(self, PcAction::Run { .. } | PcAction::WriteFile { .. } | PcAction::LookAtScreen | PcAction::Ask(_))
     }
 
     /// The exact command or file for the permission card's code block.
     pub fn detail(&self) -> Option<(String, String)> {
         match self {
-            PcAction::Run { cmd, cwd, .. } => Some((
-                format!("Runs in {}", cwd.as_deref().unwrap_or("your home folder")),
-                format!("$ {cmd}"),
+            PcAction::Run { cmd, cwd, password, .. } => Some((
+                format!(
+                    "Runs in {}{}",
+                    cwd.as_deref().unwrap_or("your home folder"),
+                    if password.is_some() { " · uses your password" } else { "" }
+                ),
+                format!("$ {}", crate::secret::masked(cmd)),
             )),
-            PcAction::WriteFile { path, content, .. } => {
-                Some((format!("{path} · {} lines, {} bytes", content.lines().count(), content.len()), content.clone()))
-            }
+            PcAction::WriteFile { path, content, .. } => Some((
+                format!("{path} · {} lines, {} bytes", content.lines().count(), content.len()),
+                crate::secret::masked(content),
+            )),
             _ => None,
         }
     }
@@ -227,6 +284,18 @@ impl PcAction {
             _ => None,
         }
     }
+}
+
+/// `run_command`'s `password`: a secret handle, for a `sudo` command only.
+fn password(args: &Value) -> Result<String, String> {
+    let p = text("run_command", args, "password")?;
+    if crate::secret::sudo_args(&text("run_command", args, "cmd")?).is_none() {
+        return Err("run_command: `password` is only for commands that start with sudo".into());
+    }
+    if !crate::secret::mentions(&p) {
+        return Err(format!("run_command: `password` must be a handle like {}, never the value", crate::secret::handle(1)));
+    }
+    Ok(p)
 }
 
 /// The model's optional `why` (or `label`): a short reason in plain words.
@@ -381,7 +450,7 @@ mod tests {
         assert!(PcAction::from_tool("press_keys", &obj(&[("keys", Value::Str("ctrl+nope".into()))])).is_err());
         assert!(PcAction::from_tool("run_shell", &obj(&[])).is_err());
         let run = PcAction::from_tool("run_command", &obj(&[("cmd", Value::Str("ls -la".into()))])).unwrap();
-        assert_eq!(run, PcAction::Run { cmd: "ls -la".into(), cwd: None, why: None });
+        assert_eq!(run, PcAction::Run { cmd: "ls -la".into(), cwd: None, why: None, password: None });
         assert!(!run.is_gui() && click.is_gui());
         assert_eq!(run.describe(), "Look through your files");
         let curl = "curl -s 'wttr.in/Cairo?format=j1'";
@@ -394,6 +463,27 @@ mod tests {
         assert_eq!(PcAction::from_tool("look_at_screen", &obj(&[])).unwrap(), PcAction::LookAtScreen);
         assert!(PcAction::from_tool("open_url", &obj(&[("url", Value::Str("file:///etc/passwd".into()))])).is_err());
         assert!(PcAction::from_tool("click", &obj(&[("x", Value::Num(1.0))])).is_err());
+    }
+
+    #[test]
+    fn ask_value_and_sudo_passwords_parse() {
+        let ask = |fields: &[(&str, Value)]| PcAction::from_tool("ask_value", &obj(fields));
+        let label = ("label", Value::Str("Pick one".into()));
+        let pick = ask(&[label.clone(), ("kind", Value::Str("choice".into())), ("choices", Value::Arr(vec![Value::Str("A".into())]))]).unwrap();
+        assert!(matches!(&pick, PcAction::Ask(q) if q.kind == ValueKind::Choice && q.choices == ["A"]));
+        assert!(!pick.is_gui() && pick.detail().is_none());
+        assert!(matches!(ask(std::slice::from_ref(&label)).unwrap(), PcAction::Ask(q) if q.kind == ValueKind::Text));
+        assert!(ask(&[label.clone(), ("kind", Value::Str("choice".into()))]).is_err(), "choice needs choices");
+        assert!(ask(&[label.clone(), ("kind", Value::Str("pin".into()))]).is_err());
+        assert!(ask(&[("kind", Value::Str("secret".into()))]).is_err(), "label is required");
+        let run = |cmd: &str, pw: &str| {
+            PcAction::from_tool("run_command", &obj(&[("cmd", Value::Str(cmd.into())), ("password", Value::Str(pw.into()))]))
+        };
+        assert!(run("sudo apt update", "{{secret:1}}").is_ok());
+        assert!(run("apt update", "{{secret:1}}").unwrap_err().contains("only for commands that start with sudo"));
+        assert!(run("sudo apt update", "hunter2").unwrap_err().contains("never the value"));
+        let w = PcAction::WriteFile { path: "/tmp/a".into(), content: "k={{secret:2}}".into(), why: None };
+        assert_eq!(w.detail().unwrap().1, "k=••••");
     }
 
     #[test]

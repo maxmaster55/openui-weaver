@@ -10,11 +10,13 @@ pub struct UiSource {
     parser: StreamParser<'static>,
     /// Tokens since the last parse.
     pending: String,
+    /// Everything pushed so far: what a pin saves.
+    text: String,
 }
 
 impl Default for UiSource {
     fn default() -> Self {
-        UiSource { parser: StreamParser::new(crate::library::library()), pending: String::new() }
+        UiSource { parser: StreamParser::new(crate::library::library()), pending: String::new(), text: String::new() }
     }
 }
 
@@ -22,6 +24,12 @@ impl UiSource {
     /// Queue the next chunk; nothing is parsed yet.
     pub fn push(&mut self, chunk: &str) {
         self.pending.push_str(chunk);
+        self.text.push_str(chunk);
+    }
+
+    /// The whole reply as the model wrote it so far.
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     /// The reply so far, when chunks arrived since the last call and it holds

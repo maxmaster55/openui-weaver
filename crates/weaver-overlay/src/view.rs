@@ -25,6 +25,7 @@ use crate::errors::friendly;
 use crate::machine::Permit;
 use crate::library::{library, ANCHORS};
 use crate::drag;
+use crate::pins::{PinHit, Pins, HEADER, PAD};
 use crate::machine::Shot;
 
 /// The card's opacity while the user works elsewhere.
@@ -62,6 +63,10 @@ pub enum Card {
     /// Asking before a PC action runs: what will happen, in plain words.
     /// `detail` is the exact command or file (a label and a code block).
     Permit { action: String, detail: Option<(String, String)>, always: String },
+    /// The model asks the user for a value. `value` is what the field shows
+    /// (one `•` per character for a secret, never the secret itself);
+    /// `choices` become buttons instead of a field.
+    Ask { label: String, hint: Option<String>, secret: bool, value: String, choices: Vec<String> },
     /// Something failed. `retry` is the question to ask again, if any;
     /// `details` shows the raw `message` under the friendly words.
     Error { message: String, retry: Option<String>, details: bool },
@@ -170,7 +175,7 @@ fn control_stmt(id: &str, tool: &str) -> String {
 impl Card {
     /// The overlay's own cards are OpenUI Lang too, so all of them look like
     /// OpenUI. Replies arrive already parsed.
-    fn source(&self) -> Option<String> {
+    pub(crate) fn source(&self) -> Option<String> {
         let hint = |t: &str| format!("TextContent({}, \"small\")", lit(t));
         match self {
             Card::None | Card::Reply => None,
@@ -230,6 +235,30 @@ impl Card {
                 control_stmt("always", actions::ALLOW_ALWAYS),
                 control_stmt("deny", actions::DENY),
             )),
+            Card::Ask { label, hint: note, secret, value, choices } => {
+                let sub = if *secret { "Kept private: the assistant never sees it" } else { "The assistant needs this to go on" };
+                let mut items = vec![format!("CardHeader({}, {})", lit(label), lit(sub))];
+                if let Some(n) = note {
+                    items.push(hint(n));
+                }
+                if choices.is_empty() {
+                    let kind = if *secret { "password" } else { "text" };
+                    items.push(format!("Input(\"value\", {}, {}, null, {})", lit(note.as_deref().unwrap_or("")), lit(kind), lit(value)));
+                    items.push(hint("Enter to send · Esc to skip"));
+                } else {
+                    let buttons: Vec<String> = choices
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let style = if i == 0 { "primary" } else { "secondary" };
+                            format!("Button({}, Action([@ToAssistant({})]), {})", lit(c), lit(c), lit(style))
+                        })
+                        .collect();
+                    items.push(format!("Buttons([{}])", buttons.join(", ")));
+                    items.push(hint("Esc to skip"));
+                }
+                Some(format!("root = Card([{}])", items.join(", ")))
+            }
             Card::Error { message, retry, details } => {
                 let e = friendly(message);
                 let retry = retry.as_deref().filter(|q| !q.trim().is_empty());
@@ -309,6 +338,12 @@ pub struct View {
     drawn: Option<Rect>,
     /// The smart ball, once the card has collapsed into it (or is coming back).
     ball: Option<BallView>,
+    /// Widgets the user kept on screen; drawn even when the card is gone.
+    pub pins: Pins,
+    /// The finished reply's source, while its card offers the Pin pill.
+    pinnable: Option<String>,
+    /// The pin whose widget the pointer pressed (a slider being dragged).
+    pressed_pin: Option<u64>,
 }
 
 /// The card collapsed into an orb on a dark backdrop. One `motion::ui`
@@ -398,6 +433,9 @@ impl View {
             frame: Pixmap::new(width, height).expect("screen size is non-zero"),
             drawn: None,
             ball: None,
+            pins: Pins::default(),
+            pinnable: None,
+            pressed_pin: None,
         }
     }
 
@@ -463,6 +501,7 @@ impl View {
     /// after another.
     fn show(&mut self, card: Card, result: Option<ParseResult>, anchors: Vec<Anchor>) -> Result<(), String> {
         self.opacity.set_target(1.0);
+        self.pinnable = None;
         let mut next = Vec::with_capacity(anchors.len());
         let mut fresh = 0.0;
         for anchor in anchors {
@@ -645,6 +684,42 @@ impl View {
     /// Fade everything out (Escape).
     pub fn fade_out(&mut self) {
         self.opacity.set_target(0.0);
+        self.pinnable = None;
+    }
+
+    /// The finished reply (`source`) can be pinned: its card shows the Pin pill.
+    pub fn offer_pin(&mut self, source: String) {
+        self.pinnable = (self.card == Card::Reply && self.panel.is_some()).then_some(source);
+    }
+
+    /// Move the reply's panel, with its state, into a new pin where the card
+    /// is, and drop the card. The pin's id, or `None` with nothing to pin.
+    pub fn pin_reply(&mut self) -> Result<Option<u64>, String> {
+        let (Some(card), Some(source)) = (self.live_card(), self.pinnable.take()) else { return Ok(None) };
+        let Some(panel) = self.panel.take() else { return Ok(None) };
+        let at = (card.x - PAD, card.y - HEADER - PAD);
+        let at = drag::clamp(at, (panel.width() + 2.0 * PAD, HEADER + panel.height() + 2.0 * PAD), self.screen());
+        self.card_alpha = Animated::resting(0.0, motion::ui());
+        self.anchors.clear();
+        self.pins.add(source, at, panel).map(Some)
+    }
+
+    /// The Pin pill under a finished reply card (above it near the bottom).
+    fn pill_rect(&self) -> Option<Rect> {
+        self.pinnable.as_ref()?;
+        if self.ball.is_some() {
+            return None;
+        }
+        let card = self.live_card()?;
+        let (w, h) = (64.0, 28.0);
+        let below = card.bottom() + tok::SPACE_S;
+        let y = if below + h <= f64::from(self.height) { below } else { card.y - tok::SPACE_S - h };
+        Some(Rect { x: card.right() - w, y, w, h })
+    }
+
+    /// The card, unless it has faded out (then it no longer takes the pointer).
+    fn live_card(&self) -> Option<Rect> {
+        self.card_rect().filter(|_| self.opacity.target() > 0.0)
     }
 
     /// Put the card's top-left at `pin` from now on (`None`: back to where
@@ -708,6 +783,7 @@ impl View {
         if self.ball.as_ref().is_some_and(|b| !b.up()) {
             self.ball = None;
         }
+        self.pins.settle();
     }
 
     /// Step all animations by `dt` seconds. True while anything moves.
@@ -724,7 +800,10 @@ impl View {
             self.retarget_height();
             self.card_at = self.place_card();
         }
-        if self.panel.as_mut().is_some_and(|p| p.advance(dt)) {
+        moving |= self.pins.advance(dt);
+        // A faded-out card's widgets stop ticking: an idle overlay draws nothing new.
+        let gone = self.faded_out();
+        if !gone && self.panel.as_mut().is_some_and(|p| p.advance(dt)) {
             moving = true;
             self.retarget_height();
         }
@@ -803,11 +882,13 @@ impl View {
     /// Screen rectangles that take the pointer. Only the panel: anchors point
     /// at things the user should be able to click through them.
     /// While the ball is up, only the ball: the rest of the screen is the user's.
+    /// Pins (and the Pin pill) always take it.
     pub fn input_rects(&self) -> Vec<Rect> {
-        match &self.ball {
+        let own = match &self.ball {
             Some(b) if b.up() => vec![b.to],
-            _ => self.card_rect().into_iter().collect(),
-        }
+            _ => self.live_card().into_iter().collect(),
+        };
+        own.into_iter().chain(self.pill_rect()).chain(self.pins.rects()).collect()
     }
 
     /// Everything drawn this frame, for damage tracking.
@@ -817,7 +898,8 @@ impl View {
         let anchors = self.anchors.iter().filter(|_| card_shows).map(|d| d.anchor.bounds().inflate(40.0));
         let card = self.card_rect().filter(|_| card_shows).map(|r| r.inflate(12.0));
         let ball = self.ball_rect().map(|r| r.inflate(4.0));
-        card.into_iter().chain(ball).chain(anchors).reduce(|a, b| a.union(&b))
+        let pill = self.pill_rect().map(|r| r.inflate(2.0));
+        card.into_iter().chain(ball).chain(anchors).chain(pill).reduce(|a, b| a.union(&b))
     }
 
     pub fn anchor_count(&self) -> usize {
@@ -829,12 +911,64 @@ impl View {
         self.panel.as_ref().is_some_and(Surface::has_issues)
     }
 
+    /// The pointer moved with the button down: a pressed slider follows.
+    /// True when the panel changed.
+    pub fn drag_panel(&mut self, x: f64, y: f64) -> bool {
+        if let Some(pin) = self.pressed_pin.and_then(|id| self.pins.get_mut(id)) {
+            let (bx, by) = pin.body_at();
+            return pin.surface.drag(x - bx, y - by);
+        }
+        let (Some(card), Some(panel)) = (self.card_rect(), &mut self.panel) else { return false };
+        panel.drag(x - card.x, y - card.y + self.scroll)
+    }
+
+    /// The button went up: the pin whose widget was pressed, to save.
+    pub fn release_panel(&mut self) -> Option<u64> {
+        if let Some(p) = &mut self.panel {
+            p.release();
+        }
+        let id = self.pressed_pin.take()?;
+        self.pins.get_mut(id)?.surface.release();
+        Some(id)
+    }
+
+    /// A key for the focused pin's widget.
+    pub fn pin_key(&mut self, key: openui_native::Key) -> Option<u64> {
+        let id = self.pins.focused()?;
+        self.pins.get_mut(id)?.surface.key(key);
+        Some(id)
+    }
+
     /// Press the panel at screen point `(x, y)`.
     pub fn press_at(&mut self, x: f64, y: f64) -> Result<Press, String> {
+        let on = |r: Option<Rect>| r.is_some_and(|r| r.contains(x, y));
+        let own = match self.ball.as_ref().filter(|b| b.up()) {
+            Some(b) => b.to.contains(x, y),
+            None => on(self.live_card()),
+        };
+        if !own {
+            if on(self.pill_rect()) {
+                return Ok(Press::Pin);
+            }
+            if let Some((id, hit)) = self.pins.hit(x, y) {
+                self.pins.raise(id);
+                self.pins.focus(Some(id));
+                if hit == PinHit::Body {
+                    self.pressed_pin = Some(id);
+                    let pin = self.pins.get_mut(id).expect("hit above");
+                    let (bx, by) = pin.body_at();
+                    // A pin outlives its task: its buttons have no one to talk to.
+                    pin.surface.press(x - bx, y - by);
+                    self.calls.0.borrow_mut().clear();
+                }
+                return Ok(Press::Pinned { id, hit });
+            }
+        }
+        self.pins.focus(None);
         if let Some(b) = self.ball.as_ref().filter(|b| b.up()) {
             return Ok(if b.to.contains(x, y) { Press::Ball } else { Press::Outside });
         }
-        let (Some(card), Some(panel)) = (self.card_rect().filter(|r| r.contains(x, y)), &mut self.panel) else {
+        let (Some(card), Some(panel)) = (self.live_card().filter(|r| r.contains(x, y)), &mut self.panel) else {
             return Ok(Press::Outside);
         };
         self.calls.0.borrow_mut().clear();
@@ -868,7 +1002,8 @@ impl View {
     /// screen area that changed since the last call. Only that area is
     /// cleared and drawn; the rest of the frame is kept.
     pub fn frame(&mut self) -> Result<(&Pixmap, Option<Rect>), String> {
-        let now = self.bounds().filter(|_| self.opacity.value() > 0.0);
+        let card = self.bounds().filter(|_| self.opacity.value() > 0.0);
+        let now = card.into_iter().chain(self.pins.rects().into_iter().map(|r| r.inflate(2.0))).reduce(|a, b| a.union(&b));
         let damage = match (self.drawn, now) {
             (Some(a), Some(b)) => Some(a.union(&b)),
             (a, b) => a.or(b),
@@ -896,9 +1031,14 @@ impl View {
     /// element carries the overall opacity itself, so no screen-sized layer
     /// is needed.
     pub fn draw(&mut self, target: &mut PixmapMut<'_>) -> Result<(), String> {
+        // Pins sit under the card and stay when it fades out.
+        tok::with_light(self.light.value(), || self.pins.draw(target))?;
         let opacity = (self.opacity.value() * self.dim.value()).clamp(0.0, 1.0) as f32;
         if opacity <= 0.0 {
             return Ok(());
+        }
+        if let Some(r) = self.pill_rect() {
+            paint_svg(&tok::with_light(self.light.value(), || pill_svg(r, opacity * self.card_alpha.value() as f32)), target, Transform::identity())?;
         }
         // The card (and what it points at) fades out as it shrinks into the ball.
         let card_left = self.ball.as_ref().map_or(1.0, |b| 1.0 - b.fade()) as f32;
@@ -1072,7 +1212,7 @@ fn draw_ball(b: &mut BallView, clock: f64, opacity: f32, target: &mut PixmapMut<
 }
 
 /// A rectangle with round corners (a circle when `radius` is half the side).
-fn rounded_rect(r: Rect, radius: f64) -> Option<tiny_skia::Path> {
+pub(crate) fn rounded_rect(r: Rect, radius: f64) -> Option<tiny_skia::Path> {
     let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
     let rad = (radius as f32).min(w / 2.0).min(h / 2.0).max(0.0);
     // Cubic Bézier handle length for a quarter circle.
@@ -1114,6 +1254,23 @@ pub enum Press {
     Ball,
     /// "Details" on the error card: show or hide the raw error.
     Details,
+    /// The Pin pill under a finished reply.
+    Pin,
+    /// A pinned widget (its header, its ×, or the widget).
+    Pinned { id: u64, hit: PinHit },
+}
+
+/// The Pin pill: a quiet surface pill with a pushpin and its label.
+fn pill_svg(r: Rect, opacity: f32) -> String {
+    let (w, h) = (r.right().ceil(), r.bottom().ceil());
+    let (cx, cy) = (r.x + 20.0, r.y + r.h / 2.0);
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" font-family="{FAMILY}"><g opacity="{opacity:.3}"><rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{:.1}" {} {} stroke-width="1"/><g transform="translate({cx:.1} {cy:.1}) rotate(45)" fill="none" {} stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M-3 -5 h6 l-1 4 l2 2 h-8 l2 -2 z M0 1 v5"/></g><text x="{:.1}" y="{:.1}" font-size="14" font-weight="500" {}>Pin</text></g></svg>"#,
+        r.x, r.y, r.w, r.h, r.h / 2.0,
+        tok::SURFACE.fill_attr(), tok::BORDER_INTERACTIVE.stroke_attr(),
+        tok::TEXT_SECONDARY.stroke_attr(),
+        r.x + 32.0, cy + 5.0, tok::TEXT.fill_attr(),
+    )
 }
 
 #[cfg(test)]
@@ -1242,6 +1399,34 @@ mod tests {
             .iter()
             .all(|d| (d.progress.value() - 1.0).abs() < 0.01));
         assert!((0.6..2.0).contains(&t), "progress took {t}s");
+    }
+
+    #[test]
+    fn the_pin_pill_turns_a_finished_reply_into_a_pin_that_outlives_the_card() {
+        let mut v = View::new(1280, 800);
+        let src = "$r = 30\nroot = Stack([Slider(\"r\", \"continuous\", 10, 60, 1, null, \"Radius\", null, $r)])";
+        v.show_reply(parse(src, library()), true).unwrap();
+        v.settle();
+        assert!(v.pill_rect().is_none(), "no pill before the reply is offered");
+        v.offer_pin(src.into());
+        v.settle();
+        let pill = v.pill_rect().unwrap();
+        let card = v.card_rect().unwrap();
+        assert!(pill.y >= card.bottom() && v.input_rects().contains(&pill));
+        assert_eq!(v.press_at(pill.x + 10.0, pill.y + 10.0).unwrap(), Press::Pin);
+        assert_eq!(v.pin_reply().unwrap(), Some(1));
+        assert!(v.card_rect().is_none() && v.pill_rect().is_none());
+        v.fade_out();
+        v.settle();
+        let pin = v.pins.get(1).unwrap().rect();
+        assert!((pin.y + HEADER + PAD - card.y).abs() < 1.0, "the widget stays where the card was");
+        assert_eq!(v.input_rects(), vec![pin], "only the pin takes the pointer");
+        let (frame, damage) = v.frame().unwrap();
+        assert!(damage.is_some_and(|d| d.contains(pin.x + 5.0, pin.y + 5.0)));
+        assert!(alpha_at(frame, (pin.x + pin.w / 2.0) as u32, (pin.y + HEADER + 10.0) as u32) > 0, "drawn after the fade");
+        assert_eq!(v.press_at(5.0, 5.0).unwrap(), Press::Outside);
+        assert_eq!(v.press_at(pin.x + 10.0, pin.y + HEADER + 10.0).unwrap(), Press::Pinned { id: 1, hit: PinHit::Body });
+        assert_eq!(v.pins.focused(), Some(1));
     }
 
     #[test]

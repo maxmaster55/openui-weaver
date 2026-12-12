@@ -115,7 +115,7 @@ enum Cmd {
         question: String,
         #[arg(long, default_value_t = 2.0)]
         hold: f64,
-        /// Show the overlay's own card instead: prompt, permit or error; or
+        /// Show the overlay's own card instead: prompt, permit or error; `pins` (the reply with its Pin pill, beside two pins); or
         /// `ball`: the thinking card collapsing into the smart ball, flying to
         /// a corner and coming back (the reply file is ignored).
         #[arg(long)]
