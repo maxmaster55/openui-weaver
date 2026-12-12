@@ -16,6 +16,10 @@ weaver-motion = { git = "https://github.com/maxmaster55/weave-motion" }
 resvg = "0.51"
 tiny-skia = "0.12"
 skrifa = "0.50"
+# usvg's own shaper and bidi (already built for it): measure fallback-font
+# runs (Arabic) the way they are drawn, and find a line's direction.
+harfrust = "0.16"
+unicode-bidi = "0.3"
 serde_json.workspace = true
 
 [lints]

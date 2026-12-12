@@ -1573,11 +1573,13 @@ dependencies = [
 name = "openui-native"
 version = "0.1.0"
 dependencies = [
+ "harfrust",
  "openui-lang",
  "resvg",
  "serde_json",
  "skrifa",
  "tiny-skia",
+ "unicode-bidi",
  "weaver-charts",
  "weaver-icons",
  "weaver-layout",

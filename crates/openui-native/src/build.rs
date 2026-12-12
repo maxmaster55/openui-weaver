@@ -7,7 +7,7 @@ use openui_lang::value::{js_number_string, Element, Value};
 use weaver_charts::{Chart, Theme};
 use weaver_layout::{Align, Insets, Justify, Style};
 
-use crate::node::{text_lines, text_width, Anchor, Field, Hit, Look, Node};
+use crate::node::{text_lines, text_width, Anchor, Caret, Field, Hit, Look, Node};
 use crate::surface::Focus;
 use crate::theme::*;
 
@@ -697,7 +697,9 @@ fn button(b: &Element, form: Option<&str>) -> Node {
 }
 
 fn field_box(w: f64, h: f64, focused: bool, kids: Vec<Node>, style: Style) -> Node {
-    let stroke = if focused { ACCENT } else { BORDER_INTERACTIVE };
+    // Focus shows as the blinking caret and a slightly stronger neutral
+    // border: no accent ring.
+    let stroke = if focused { BORDER_FOCUSED } else { BORDER_INTERACTIVE };
     Node::boxed(style.size(w, h).padding(pad(0.0, SPACE_M)), Some(SUNK), Some(stroke), RADIUS_M, kids).clipped()
 }
 
@@ -718,21 +720,19 @@ fn text_field(e: &Element, field: Field, value: &Value, editing: bool, w: f64, r
         raw.pop();
     }
     let shown = if s(e, "type") == Some("password") { "•".repeat(raw.chars().count()) } else { raw };
-    let (text, color) = if shown.is_empty() { (s(e, "placeholder").unwrap_or("").to_string(), TEXT_DISABLED) } else { (shown, TEXT) };
-    let caret = || Node::boxed(Style::new().size(1.5, 18.0), Some(TEXT), None, 0.0, Vec::new());
+    // Typing happens at the end of the value; over a placeholder the caret
+    // waits where the first letter will go.
+    let (text, color, caret) = if shown.is_empty() {
+        (s(e, "placeholder").unwrap_or("").to_string(), TEXT_DISABLED, editing.then_some(Caret::Start(TEXT)))
+    } else {
+        (shown, TEXT, editing.then_some(Caret::End(TEXT)))
+    };
     let ty = if rows == 1 { LABEL_SM } else { BODY_SM };
     // Leave room for the caret after the last line.
     let mut lines = text_lines(&text, ty, inner - 4.0);
     if rows == 1 && lines.len() <= 1 {
-        let mut kids = vec![];
-        if editing && color == TEXT_DISABLED {
-            kids.push(caret());
-        }
-        kids.push(Node::label(lines.first().map_or("", String::as_str), LABEL_SM, color));
-        if editing && color == TEXT {
-            kids.push(caret());
-        }
-        return field_box(w, 40.0, editing, kids, Style::row().align(Align::Center).gap(1.0)).hit(Hit::Edit(field));
+        let line = Node::lines(lines, ty, color, inner, caret);
+        return field_box(w, 40.0, editing, vec![line], Style::row().align(Align::Center)).hit(Hit::Edit(field));
     }
     // An Input grows to a few lines, a TextArea keeps its rows; past that the
     // field scrolls to the end, where typing happens.
@@ -743,19 +743,7 @@ fn text_field(e: &Element, field: Field, value: &Value, editing: bool, w: f64, r
     } else {
         lines.truncate(shown_rows);
     }
-    let last = lines.len().saturating_sub(1);
-    let kids = lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let line = Node::label(l, ty, color);
-            if editing && i == last {
-                Node::group(Style::row().align(Align::Center).gap(1.0), vec![line, caret()])
-            } else {
-                line
-            }
-        })
-        .collect();
+    let kids = vec![Node::lines(lines, ty, color, inner, caret)];
     let (h, style) = if rows == 1 {
         (40.0 + (shown_rows - 1) as f64 * ty.line(), Style::column().justify(Justify::Center))
     } else {
