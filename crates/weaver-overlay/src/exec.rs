@@ -61,12 +61,12 @@ fn write_file(path: &str, content: &str) -> Result<String, String> {
 /// `sh -c cmd` with stdout and stderr captured; killed (with its process
 /// group) when `cancel` is set or after `timeout`.
 pub fn run_command(cmd: &str, cwd: Option<&str>, cancel: &AtomicBool, timeout: Duration) -> String {
-    let plain = Prepared { script: cmd.to_owned(), env: Vec::new(), stdin: None };
+    let plain = Prepared { script: cmd.to_owned(), stdin: None };
     run_prepared(cmd, &plain, cwd, cancel, timeout)
 }
 
-/// The process for `p`: `sh -c script`, secrets only in its environment
-/// and on its stdin, never in argv.
+/// The process for `p`: `sh -c script`, secrets only on its stdin, never in
+/// argv or the environment.
 pub fn command(p: &Prepared, dir: &str) -> Command {
     let mut c = Command::new("sh");
     c.arg("-c")
@@ -76,9 +76,6 @@ pub fn command(p: &Prepared, dir: &str) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    for (var, secret) in &p.env {
-        c.env(var, secret.expose());
-    }
     c
 }
 
@@ -205,14 +202,22 @@ mod tests {
     #[test]
     fn secrets_reach_the_command_but_never_argv_or_the_report() {
         let v = vault();
-        // The value arrives through the environment and is masked in the output.
+        // The value arrives on stdin and is masked in the output.
         let echo = PcAction::Run { cmd: "echo got {{secret:1}}".into(), cwd: Some("/tmp".into()), why: None, password: None };
         assert_eq!(run(&echo, &v, &AtomicBool::new(false)), "Ran: echo got {{secret:1}}\nexit 0\ngot ••••");
         let p = v.prepare("echo {{secret:1}}", None).unwrap();
         let c = command(&p, "/tmp");
         let argv: Vec<_> = std::iter::once(c.get_program()).chain(c.get_args()).map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(argv, ["sh", "-c", "echo \"$WEAVER_SECRET_1\""]);
-        assert!(c.get_envs().any(|(k, v)| k == "WEAVER_SECRET_1" && v.is_some_and(|v| v == "hunter2")));
+        assert_eq!(argv, ["sh", "-c", "IFS= read -r WEAVER_SECRET_1\necho \"$WEAVER_SECRET_1\""]);
+        assert!(c.get_envs().next().is_none(), "nothing secret in the environment");
+        // Not exported: neither the shell's /proc/<pid>/environ nor a child's env has it.
+        let peek = PcAction::Run {
+            cmd: "x={{secret:1}}; tr '\\0' '\\n' </proc/$$/environ | grep -c WEAVER_SECRET; env | grep -c WEAVER_SECRET; echo ${#x}".into(),
+            cwd: Some("/tmp".into()),
+            why: None,
+            password: None,
+        };
+        assert!(run(&peek, &v, &AtomicBool::new(false)).ends_with("\n0\n0\n7"), "{}", run(&peek, &v, &AtomicBool::new(false)));
         // sudo reads it on stdin: `sudo -S -p ''` and nothing secret in argv.
         let p = v.prepare("sudo apt update", Some("{{secret:1}}")).unwrap();
         let c = command(&p, "/tmp");
@@ -220,7 +225,7 @@ mod tests {
         assert_eq!(args, ["-c", "sudo -S -p '' apt update"]);
         assert!(!args.iter().any(|a| a.contains("hunter2")) && c.get_envs().next().is_none());
         // The stdin plumbing, with a stand-in that reads it like sudo does.
-        let stand_in = Prepared { script: "read pw; echo ${#pw}".into(), env: Vec::new(), stdin: p.stdin.clone() };
+        let stand_in = Prepared { script: "read pw; echo ${#pw}".into(), stdin: p.stdin.clone() };
         assert_eq!(run_prepared("x", &stand_in, Some("/tmp"), &AtomicBool::new(false), TIMEOUT), "Ran: x\nexit 0\n7");
         // A handle the user never gave fails before anything runs.
         let bad = PcAction::Run { cmd: "echo {{secret:2}}".into(), cwd: None, why: None, password: None };

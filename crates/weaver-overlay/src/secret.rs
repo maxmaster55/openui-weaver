@@ -2,9 +2,10 @@
 //!
 //! A [`Secret`] lives in memory only and is overwritten with zeros when
 //! dropped; its `Debug` prints `••••`. The model gets an opaque handle
-//! (`{{secret:1}}`) and the executor puts the value in at run time: in a
-//! command through an environment variable (never argv), for `sudo` on
-//! stdin, and the command's output has it masked before the model reads it.
+//! (`{{secret:1}}`) and the executor puts the value in at run time: a
+//! command reads it on stdin into an unexported shell variable (never argv,
+//! never the environment in `/proc/<pid>/environ`), `sudo` reads the password
+//! on stdin too, and the command's output has it masked before the model reads it.
 //! The [`Vault`] is cleared when the task ends.
 
 use std::fmt;
@@ -116,14 +117,15 @@ impl fmt::Debug for Vault {
     }
 }
 
-/// A command ready to run: the shell text, its environment and its stdin.
+/// A command ready to run: the shell text and its stdin.
 #[derive(Debug)]
 pub struct Prepared {
-    /// What `sh -c` gets: handles replaced by `"$WEAVER_SECRET_n"`.
+    /// What `sh -c` gets: one `IFS= read -r WEAVER_SECRET_n` line per
+    /// secret, then the command with handles replaced by `"$WEAVER_SECRET_n"`.
+    /// The variables are never exported, so no child's environment has them.
     pub script: String,
-    /// `WEAVER_SECRET_n` → value, set on the child only.
-    pub env: Vec<(String, Secret)>,
-    /// Fed to the command's stdin (the sudo password, with a newline).
+    /// Fed to the command's stdin: each secret on its own line, in the order
+    /// the script reads them, then the sudo password line.
     pub stdin: Option<Secret>,
 }
 
@@ -165,38 +167,53 @@ impl Vault {
         Ok(out)
     }
 
-    /// A shell command: handles become environment variables, and a
-    /// `sudo` command with a `password` handle reads it on stdin.
+    /// A shell command: handles become shell variables read from stdin, and
+    /// a `sudo` command with a `password` handle reads it on stdin after them.
     pub fn prepare(&self, cmd: &str, password: Option<&str>) -> Result<Prepared, String> {
-        let mut script = String::new();
-        let mut env: Vec<(String, Secret)> = Vec::new();
+        let mut body = String::new();
+        let mut read: Vec<u32> = Vec::new();
         let mut rest = cmd;
         for (before, n, after) in Handles(cmd) {
-            let s = self.get(n).ok_or_else(|| unknown(n))?;
-            let var = format!("WEAVER_SECRET_{n}");
-            script.push_str(before);
-            script.push_str(&format!("\"${var}\""));
-            if !env.iter().any(|(v, _)| *v == var) {
-                env.push((var, s.clone()));
+            self.line(n)?;
+            body.push_str(before);
+            body.push_str(&format!("\"$WEAVER_SECRET_{n}\""));
+            if !read.contains(&n) {
+                read.push(n);
             }
             rest = after;
         }
-        script.push_str(rest);
-        let stdin = match password {
+        body.push_str(rest);
+        let sudo = match password {
             None => None,
             Some(p) => {
                 let n = only_handle(p)?;
-                let s = self.get(n).ok_or_else(|| unknown(n))?;
-                let Some(args) = sudo_args(&script) else {
+                let Some(args) = sudo_args(&body) else {
                     return Err("run_command: `password` is only for commands that start with sudo".into());
                 };
-                script = format!("sudo -S -p '' {args}");
-                let mut line = s.clone();
-                line.push("\n");
-                Some(line)
+                body = format!("sudo -S -p '' {args}");
+                Some(n)
             }
         };
-        Ok(Prepared { script, env, stdin })
+        let mut script: String = read.iter().map(|n| format!("IFS= read -r WEAVER_SECRET_{n}\n")).collect();
+        script.push_str(&body);
+        // Lines in the order the shell, then sudo, reads them; sized up front
+        // so the buffer never reallocates (and leaves no unzeroed copy).
+        let lines: Vec<&str> = read.iter().chain(&sudo).map(|&n| self.line(n)).collect::<Result<_, _>>()?;
+        let mut stdin = Secret(Vec::with_capacity(lines.iter().map(|l| l.len() + 1).sum()));
+        for l in lines {
+            stdin.0.extend_from_slice(l.as_bytes());
+            stdin.0.push(b'\n');
+        }
+        Ok(Prepared { script, stdin: (!stdin.is_empty()).then_some(stdin) })
+    }
+
+    /// Secret `n`, which must fit on one stdin line.
+    fn line(&self, n: u32) -> Result<&str, String> {
+        let s = self.get(n).ok_or_else(|| unknown(n))?.expose();
+        if s.contains('\n') {
+            return Err(format!("{} has a line break and cannot be passed to a command", handle(n)));
+        }
+        Ok(s)
     }
 
     /// Command output for the model: every secret value masked.
@@ -282,10 +299,13 @@ mod tests {
         assert_eq!(v.substitute("no handles {{secret:x}}").unwrap().expose(), "no handles {{secret:x}}");
         assert!(v.substitute("{{secret:9}}").unwrap_err().contains("{{secret:9}}"));
         let p = v.prepare("curl -H 'Auth: {{secret:2}}' x | grep {{secret:2}}", None).unwrap();
-        assert_eq!(p.script, "curl -H 'Auth: \"$WEAVER_SECRET_2\"' x | grep \"$WEAVER_SECRET_2\"");
-        assert_eq!(p.env.len(), 1);
-        assert_eq!((p.env[0].0.as_str(), p.env[0].1.expose()), ("WEAVER_SECRET_2", "tok-XYZ"));
+        assert_eq!(p.script, "IFS= read -r WEAVER_SECRET_2\ncurl -H 'Auth: \"$WEAVER_SECRET_2\"' x | grep \"$WEAVER_SECRET_2\"");
+        assert_eq!(p.stdin.as_ref().map(Secret::expose), Some("tok-XYZ\n"));
         assert!(!p.script.contains("tok-XYZ"));
+        // A value that would split across stdin lines is refused.
+        let mut v = v;
+        v.keep(3, Secret::of("a\nb"));
+        assert!(v.prepare("echo {{secret:3}}", None).unwrap_err().contains("line break"));
     }
 
     #[test]
@@ -294,6 +314,10 @@ mod tests {
         let p = v.prepare("  sudo apt update", Some("{{secret:1}}")).unwrap();
         assert_eq!(p.script, "sudo -S -p '' apt update");
         assert_eq!(p.stdin.as_ref().map(Secret::expose), Some("hunter2\n"));
+        // Handles in the command are read first, the sudo password last.
+        let p = v.prepare("sudo login {{secret:2}}", Some("{{secret:1}}")).unwrap();
+        assert_eq!(p.script, "IFS= read -r WEAVER_SECRET_2\nsudo -S -p '' login \"$WEAVER_SECRET_2\"");
+        assert_eq!(p.stdin.as_ref().map(Secret::expose), Some("tok-XYZ\nhunter2\n"));
         assert!(v.prepare("ls", Some("{{secret:1}}")).unwrap_err().contains("only for commands that start with sudo"));
         assert!(v.prepare("sudo ls", Some("hunter2")).unwrap_err().contains("handle"));
         assert!(v.prepare("sudoku", Some("{{secret:1}}")).is_err());

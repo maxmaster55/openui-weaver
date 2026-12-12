@@ -86,7 +86,11 @@ Secrets (`kind: "secret"`) never reach the model:
   a byte buffer reserved up front (no reallocation copies) and zeroed on drop. Its `Debug` prints `••••`.
 - The model gets a handle, `{{secret:1}}`, and puts it where the value goes.
   The executor substitutes the value at run time:
-  - in `run_command`, the handle becomes `"$WEAVER_SECRET_1"`, set only in the child's environment and never on argv;
+  - in `run_command`, the handle becomes `"$WEAVER_SECRET_1"`, a shell variable the script reads from its
+    stdin (`IFS= read -r WEAVER_SECRET_1`). It is never on argv and never exported, so it is not in
+    `/proc/<pid>/environ` of the shell or its children. A value with a line break is refused;
+    - Remaining risk: a command that puts `"$WEAVER_SECRET_1"` on another program's argv (e.g. `curl -u`)
+      exposes it in that program's `/proc/<pid>/cmdline` while it runs. The permission card shows such commands.
   - in `write_file`, it becomes the file content.
   - Command output is masked (`••••`) before the model reads it.
 - When `run_command` starts with `sudo` and has `password: "{{secret:n}}"`, the command runs as

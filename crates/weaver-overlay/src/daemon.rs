@@ -497,9 +497,7 @@ impl Daemon {
             let (state, mut effects) = reduce(state, event);
             self.state = state;
             // The task is over: its secrets go (zeroed on drop).
-            if self.state.task().is_none() {
-                self.vault.forget();
-            }
+            crate::machine::retire_secrets(&self.state, &mut self.vault);
             // Already allowed for good: skip the card and act at once. A
             // command that uses the user's password always asks.
             let auto = matches!(&self.state, State::Permitting { action, .. }

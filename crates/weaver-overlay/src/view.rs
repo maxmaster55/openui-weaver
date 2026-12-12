@@ -174,7 +174,7 @@ fn control_stmt(id: &str, tool: &str) -> String {
 impl Card {
     /// The overlay's own cards are OpenUI Lang too, so all of them look like
     /// OpenUI. Replies arrive already parsed.
-    fn source(&self) -> Option<String> {
+    pub(crate) fn source(&self) -> Option<String> {
         let hint = |t: &str| format!("TextContent({}, \"small\")", lit(t));
         match self {
             Card::None | Card::Reply => None,

@@ -693,6 +693,13 @@ fn send(turns: Vec<Turn>, shot: Option<Shot>, input: String, selection: Option<S
     }
 }
 
+/// The daemon's rule: a task's secrets live exactly as long as the task.
+pub fn retire_secrets(state: &State, vault: &mut secret::Vault) {
+    if state.task().is_none() {
+        vault.forget();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,6 +798,9 @@ mod tests {
         let cmd = PcAction::Run { cmd: "sudo -k true".into(), cwd: None, why: None, password: Some("{{secret:1}}".into()) };
         let (s, fx) = run(state, vec![Event::Token("y".into()), Event::Done { action: Some(cmd.clone()) }]);
         log.push_str(&format!("{s:?}\n{fx:?}\n{:?}\n{}\n", cmd.detail(), cmd.describe()));
+        let card = crate::view::Card::Permit { action: cmd.describe(), detail: cmd.detail(), always: cmd.always_label().into() };
+        let card = card.source().unwrap();
+        log.push_str(&format!("{vault:?}\n{:?}\n", vault.prepare("sudo -k true {{secret:1}}", Some("{{secret:1}}")).unwrap()));
         let echo = PcAction::Run { cmd: format!("echo {}", "{{secret:1}}"), cwd: Some("/tmp".into()), why: None, password: None };
         let report = crate::exec::run(&echo, &vault, &std::sync::atomic::AtomicBool::new(false));
         let (s, fx) = run(s, vec![Event::Permit(Permit::Once), Event::Ran(report)]);
@@ -798,7 +808,7 @@ mod tests {
         let cfg = crate::model::ModelConfig { base_url: "x".into(), model: "m".into(), key_var: "K".into(), key: "k".into() };
         let body = crate::model::request_body(&cfg, s.turns(), 100, 100).unwrap().to_string();
         assert!(body.contains("{{secret:1}}") && body.contains("••••"), "{body}");
-        for (what, text) in [("history", &body), ("logs", &log)] {
+        for (what, text) in [("history", &body), ("logs", &log), ("permit card", &card)] {
             assert!(!text.contains(PW) && !text.contains("s3cr3t"), "the secret leaked into the {what}");
         }
         // The permission card shows it masked and says the password is used.
@@ -808,10 +818,26 @@ mod tests {
 
     #[test]
     fn secrets_are_forgotten_when_the_task_ends() {
-        let (s, _) = run(asking(ValueKind::Secret, &[]), typed("pw"));
-        let (s, _) = run(s, vec![Event::Key(Key::Enter), Event::Token("done".into()), done()]);
-        // The daemon forgets the vault whenever there is no task.
+        let mut vault = crate::secret::Vault::default();
+        let mut state = asking(ValueKind::Secret, &[]);
+        let mut events = typed("pw");
+        events.extend([Event::Key(Key::Enter), Event::Token("done".into())]);
+        // As the daemon does: keep each secret, retire them after every step.
+        for e in events {
+            let (s, fx) = reduce(state, e);
+            for f in fx {
+                if let Effect::KeepSecret { n, secret } = f {
+                    vault.keep(n, secret);
+                }
+            }
+            retire_secrets(&s, &mut vault);
+            state = s;
+        }
+        assert_eq!(vault.len(), 1, "kept while the task runs");
+        let (s, _) = reduce(state, done());
+        retire_secrets(&s, &mut vault);
         assert!(matches!(s, State::Showing { .. }) && s.task().is_none());
+        assert!(vault.is_empty() && vault.substitute("{{secret:1}}").is_err());
     }
 
     /// A conversation with one answer on screen.
