@@ -957,9 +957,13 @@ impl View {
                     self.pressed_pin = Some(id);
                     let pin = self.pins.get_mut(id).expect("hit above");
                     let (bx, by) = pin.body_at();
-                    // A pin outlives its task: its buttons have no one to talk to.
-                    pin.surface.press(x - bx, y - by);
+                    let events = pin.surface.press(x - bx, y - by);
+                    // A pin outlives its task: PC actions stay off, but a
+                    // message button starts a new question about the pin.
                     self.calls.0.borrow_mut().clear();
+                    if let Some(e) = events.into_iter().find(|e| e.kind == "continue_conversation" && !e.message.is_empty()) {
+                        return Ok(Press::FromPin { id, message: e.message });
+                    }
                 }
                 return Ok(Press::Pinned { id, hit });
             }
@@ -1258,6 +1262,8 @@ pub enum Press {
     Pin,
     /// A pinned widget (its header, its ×, or the widget).
     Pinned { id: u64, hit: PinHit },
+    /// A message button on a pinned widget.
+    FromPin { id: u64, message: String },
 }
 
 /// The Pin pill: a quiet surface pill with a pushpin and its label.
@@ -1427,6 +1433,26 @@ mod tests {
         assert_eq!(v.press_at(5.0, 5.0).unwrap(), Press::Outside);
         assert_eq!(v.press_at(pin.x + 10.0, pin.y + HEADER + 10.0).unwrap(), Press::Pinned { id: 1, hit: PinHit::Body });
         assert_eq!(v.pins.focused(), Some(1));
+    }
+
+    #[test]
+    fn a_pinned_message_button_asks_again() {
+        let mut v = View::new(1280, 800);
+        let src = "root = Card([TextContent(\"Dubai 21°C\"), Buttons([Button(\"Hourly forecast\", Action([@ToAssistant(\"hourly please\")]))])])";
+        v.show_reply(parse(src, library()), true).unwrap();
+        v.settle();
+        v.offer_pin(src.into());
+        v.settle();
+        let pill = v.pill_rect().unwrap();
+        assert_eq!(v.press_at(pill.x + 10.0, pill.y + 10.0).unwrap(), Press::Pin);
+        v.pin_reply().unwrap();
+        v.fade_out();
+        v.settle();
+        let pin = v.pins.get(1).unwrap().rect();
+        let hits: Vec<_> = ((HEADER as i32)..pin.h as i32)
+            .flat_map(|dy| [30.0, 60.0].map(|dx| v.press_at(pin.x + dx, pin.y + dy as f64).unwrap()))
+            .collect();
+        assert!(hits.contains(&Press::FromPin { id: 1, message: "hourly please".into() }), "{hits:?}");
     }
 
     #[test]
