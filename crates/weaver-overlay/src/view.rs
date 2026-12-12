@@ -21,6 +21,7 @@ use weaver_orbs::Orb;
 use crate::actions::{self, PcAction};
 use crate::anchors::{self, Anchor, AnchorShape, Rect};
 use crate::ball::OrbState;
+use crate::errors::friendly;
 use crate::machine::Permit;
 use crate::library::{library, ANCHORS};
 use crate::machine::Shot;
@@ -58,13 +59,14 @@ pub enum Card {
     /// Asking before a PC action runs: what will happen, in plain words.
     /// `detail` is the exact command or file (a label and a code block).
     Permit { action: String, detail: Option<(String, String)>, always: String },
-    /// Something failed. `retry` is the question to ask again, if any.
-    Error { message: String, retry: Option<String> },
+    /// Something failed. `retry` is the question to ask again, if any;
+    /// `details` shows the raw `message` under the friendly words.
+    Error { message: String, retry: Option<String>, details: bool },
 }
 
 impl Card {
     pub fn error(message: impl Into<String>) -> Card {
-        Card::Error { message: message.into(), retry: None }
+        Card::Error { message: message.into(), retry: None, details: false }
     }
 }
 
@@ -73,29 +75,6 @@ pub const EXAMPLES: &[&str] = &["What's the weather in Cairo?", "Make me a bounc
 
 /// What the prompt's empty input suggests.
 pub const PLACEHOLDER: &str = "Weather in Cairo, make an animation, explain this error…";
-
-/// A failure in words for the person using the overlay: a title and one
-/// sentence. Technical details (parse issues, source text, JSON) stay in the
-/// log, never on the card.
-pub fn friendly(message: &str) -> (&'static str, String) {
-    let drawing = ["OpenUI Lang", "mid-statement", "holds no UI", "not drawable", "Mutation(", "Query(", " = "];
-    if drawing.iter().any(|d| message.contains(d)) {
-        return ("Couldn't draw that answer", "The answer came back in a shape the overlay can't show. Trying again usually works.".into());
-    }
-    let line = message.lines().next().unwrap_or_default().trim();
-    let codey = line.is_empty() || line.chars().any(|c| matches!(c, '{' | '}' | '[' | ']' | '`' | '<' | '>' | '\\'));
-    if codey {
-        return ("Something went wrong", "The request failed. The details are in the overlay's log.".into());
-    }
-    let mut text: String = line.chars().take(160).collect();
-    if text.len() < line.len() {
-        text.push('…');
-    }
-    if let Some(first) = text.get(..1) {
-        text = first.to_uppercase() + &text[1..];
-    }
-    ("Something went wrong", text)
-}
 
 /// `code` hard-wrapped to `cols` characters (long URLs have no spaces to
 /// break at) and cut to `lines` lines with an ellipsis, so it can never
@@ -248,14 +227,28 @@ impl Card {
                 control_stmt("always", actions::ALLOW_ALWAYS),
                 control_stmt("deny", actions::DENY),
             )),
-            Card::Error { message, retry } => {
-                let (title, body) = friendly(message);
+            Card::Error { message, retry, details } => {
+                let e = friendly(message);
                 let retry = retry.as_deref().filter(|q| !q.trim().is_empty());
-                let button = retry.map_or(String::new(), |q| {
-                    format!("Buttons([Button(\"Retry\", Action([@ToAssistant({})]), \"primary\")]), ", lit(q))
-                });
+                let mut buttons: Vec<String> = Vec::new();
+                if let Some(q) = retry {
+                    buttons.push(format!("Button(\"Retry\", Action([@ToAssistant({})]), \"primary\")", lit(q)));
+                }
+                buttons.push(control("details", if *details { "Hide details" } else { "Details" }, "tertiary"));
+                let raw = if *details {
+                    format!("Card([TextContent({}, \"small\")], \"sunk\"), ", lit(&code_block(message, CODE_COLS, CODE_LINES)))
+                } else {
+                    String::new()
+                };
                 let keys = if retry.is_some() { "Esc to close" } else { "Type to ask again · Esc to close" };
-                Some(format!("root = Card([Callout(\"error\", {}, {}), {button}{}])", lit(title), lit(&body), hint(keys)))
+                Some(format!(
+                    "root = Card([Callout(\"error\", {}, {}), {raw}Buttons([{}]), {}]){}",
+                    lit(e.title),
+                    lit(e.hint),
+                    buttons.join(", "),
+                    hint(keys),
+                    control_stmt("details", actions::TOGGLE_DETAILS)
+                ))
             }
         }
     }
@@ -401,6 +394,14 @@ impl View {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Show or hide the raw text on the error card.
+    pub fn toggle_details(&mut self) -> Result<(), String> {
+        match self.card.clone() {
+            Card::Error { message, retry, details } => self.set(Card::Error { message, retry, details: !details }, vec![]),
+            _ => Ok(()),
+        }
     }
 
     pub fn card(&self) -> &Card {
@@ -799,6 +800,7 @@ impl View {
                 actions::ALLOW_ALWAYS if ours => Ok(Press::Permit(Permit::Always)),
                 actions::DENY if ours => Ok(Press::Permit(Permit::Deny)),
                 actions::NEW_CHAT if ours => Ok(Press::NewChat),
+                actions::TOGGLE_DETAILS if ours => Ok(Press::Details),
                 t if actions::INTERNAL.contains(&t) => Err(format!("a reply may not run the overlay's own `{t}`")),
                 t => PcAction::from_tool(t, &args).map(Press::Act),
             };
@@ -1061,6 +1063,8 @@ pub enum Press {
     NewChat,
     /// The smart ball: open it back into the card.
     Ball,
+    /// "Details" on the error card: show or hide the raw error.
+    Details,
 }
 
 #[cfg(test)]
@@ -1330,15 +1334,27 @@ mod tests {
     #[test]
     fn a_reply_that_cannot_be_parsed_never_shows_its_source() {
         let message = "the model's reply is not valid OpenUI Lang: Mutation run_command in `next = Mutation(\"run_command\", {cmd: \"ls\"})`";
-        let card = Card::Error { message: message.into(), retry: Some("weather?".into()) };
+        let card = Card::Error { message: message.into(), retry: Some("weather?".into()), details: false };
         let src = card.source().expect("error card has source");
         assert!(src.contains("Couldn't draw that answer"), "{src}");
         assert!(src.contains("@ToAssistant(\"weather?\")"), "{src}");
-        for raw in ["Mutation", "run_command", "cmd:", "OpenUI Lang"] {
+        assert!(src.contains("\"Details\""), "{src}");
+        for raw in ["run_command", "cmd:", "OpenUI Lang"] {
             assert!(!src.contains(raw), "{raw} leaked: {src}");
         }
-        let (_, json) = friendly(r#"{"error":{"message":"rate limited"}}"#);
-        assert!(!json.contains('{'), "{json}");
+        // The raw text is there only behind the Details toggle.
+        let open = Card::Error { message: message.into(), retry: None, details: true }.source().unwrap();
+        assert!(open.contains("run_command") && open.contains("Hide details"), "{open}");
+    }
+
+    #[test]
+    fn details_toggle_press_flips_the_error_card() {
+        let mut v = View::new(1280, 800);
+        v.set(Card::Error { message: "x: io: Connection refused".into(), retry: Some("hi".into()), details: false }, vec![]).unwrap();
+        v.settle();
+        assert!(v.card().clone() == Card::Error { message: "x: io: Connection refused".into(), retry: Some("hi".into()), details: false });
+        v.toggle_details().unwrap();
+        assert!(matches!(v.card(), Card::Error { details: true, .. }));
     }
 
     #[test]

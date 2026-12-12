@@ -38,7 +38,7 @@ fn own_card(kind: &str, text: &str, question: &str) -> Result<Card, String> {
             let action = crate::actions::PcAction::Run { cmd: text.to_owned(), cwd: None, why: None };
             Card::Permit { action: action.describe(), detail: action.detail(), always: action.always_label().into() }
         }
-        "error" => Card::Error { message: text.to_owned(), retry: Some(question.to_owned()) },
+        "error" => Card::Error { message: text.to_owned(), retry: Some(question.to_owned()), details: false },
         other => return Err(format!("--card {other}: expected prompt, permit, error or ball")),
     })
 }
@@ -133,7 +133,7 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
         Ok(result) => view.show_reply(result, true)?,
         Err(e) => {
             eprintln!("weaver-overlay: {e}");
-            view.set(Card::Error { message: format!("the model's reply is not valid OpenUI Lang: {e}"), retry: Some(opts.question.clone()) }, vec![])?
+            view.set(Card::Error { message: format!("the model's reply is not valid OpenUI Lang: {e}"), retry: Some(opts.question.clone()), details: false }, vec![])?
         }
     }
     let mut settle = 0;

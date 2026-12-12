@@ -333,6 +333,11 @@ impl Daemon {
                 Ok(Press::Act(action)) => self.event(Event::Requested(action)),
                 Ok(Press::Permit(p)) => self.event(Event::Permit(p)),
                 Ok(Press::NewChat) => self.event(Event::NewChat),
+                Ok(Press::Details) => {
+                    self.view.toggle_details()?;
+                    self.dirty = true;
+                    Ok(())
+                }
                 Ok(Press::Ball) => {
                     // Back to the card with the current progress; Escape stops again.
                     self.ball.open();
@@ -740,7 +745,7 @@ impl Daemon {
             // The card says it in plain words; the details go to the log.
             eprintln!("weaver-overlay: {e}");
             let retry = self.state.asked().map(str::to_owned);
-            self.view.set(Card::Error { message: e, retry }, vec![])
+            self.view.set(Card::Error { message: e, retry, details: false }, vec![])
         })
     }
 
