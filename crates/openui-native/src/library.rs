@@ -260,7 +260,7 @@ pub const COMPONENTS: &[Component] = &[
             req("width", Ty::Num),
             req("height", Ty::Num),
         ],
-        description: "A drawing scaled to fit; shape props may use $vars and $t (seconds since shown) to animate",
+        description: "A drawing scaled to fit; shape props may use $vars and $t (seconds since shown) to animate; math: @Sin(x), @Cos(x) in radians, e.g. y = 50 + 30 * @Sin(x / 20 - $t * 3)",
     },
     Component {
         name: "Rect",

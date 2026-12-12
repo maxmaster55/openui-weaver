@@ -8,8 +8,9 @@ pub enum CallKind {
     Action,
 }
 
-const FUNCTIONS: [&str; 14] = [
-    "Count", "First", "Last", "Sum", "Avg", "Min", "Max", "Sort", "Filter", "Round", "Abs", "Floor", "Ceil", "Each",
+const FUNCTIONS: [&str; 16] = [
+    "Count", "First", "Last", "Sum", "Avg", "Min", "Max", "Sort", "Filter", "Round", "Abs", "Floor", "Ceil", "Sin", "Cos",
+    "Each",
 ];
 
 const STEPS: [&str; 6] = ["Run", "ToAssistant", "OpenUrl", "Set", "Reset", "Action"];
@@ -176,6 +177,9 @@ pub(crate) fn call_function<'a>(name: &str, args: &'a [Value]) -> Value {
         "Abs" => elementwise(arg(0), &f64::abs),
         "Floor" => elementwise(arg(0), &f64::floor),
         "Ceil" => elementwise(arg(0), &f64::ceil),
+        // Radians; with `$t` they drive waves and orbits on a Canvas.
+        "Sin" => elementwise(arg(0), &f64::sin),
+        "Cos" => elementwise(arg(0), &f64::cos),
         other => panic!("call_function: {other} is not an eager builtin function"),
     }
 }
@@ -241,5 +245,14 @@ mod tests {
         assert_eq!(js_round(-2.5), -2.0);
         assert_eq!(js_round(-2.6), -3.0);
         assert_eq!(js_round(1.4), 1.0);
+    }
+
+    #[test]
+    fn sin_and_cos_are_builtins_in_radians() {
+        assert_eq!(builtin_kind("Sin"), Some(CallKind::Function));
+        assert_eq!(builtin_kind("Cos"), Some(CallKind::Function));
+        let half_pi = Value::Num(std::f64::consts::FRAC_PI_2);
+        assert!((call_function("Sin", std::slice::from_ref(&half_pi)).to_number() - 1.0).abs() < 1e-12);
+        assert!(call_function("Cos", &[half_pi]).to_number().abs() < 1e-12);
     }
 }
