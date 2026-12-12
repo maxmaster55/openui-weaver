@@ -546,6 +546,14 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
         (S::Asking { turns, .. } | S::Streaming { turns, .. }, Event::Key(Key::Escape)) => dismiss(turns, true),
 
         (S::Showing { turns }, Event::Pressed { message }) => send(turns, None, message, None),
+        // A button pressed before the stream formally ended (a slow or stuck
+        // tail): what's on screen is the reply, so stop waiting and go on.
+        (S::Streaming { mut turns, reply, .. }, Event::Pressed { message }) => {
+            turns.push(Turn::Assistant { text: reply });
+            let (s, mut fx) = send(turns, None, message, None);
+            fx.insert(0, Effect::CancelAsk);
+            (s, fx)
+        }
         // Retry on the error card: the failed question replaces itself.
         (S::Error { mut turns, .. }, Event::Pressed { message }) => {
             drop_unanswered(&mut turns);
@@ -838,6 +846,16 @@ mod tests {
         retire_secrets(&s, &mut vault);
         assert!(matches!(s, State::Showing { .. }) && s.task().is_none());
         assert!(vault.is_empty() && vault.substitute("{{secret:1}}").is_err());
+    }
+
+    #[test]
+    fn a_button_pressed_mid_stream_still_answers() {
+        let (s, _) = run(State::idle(), vec![trigger(Some("q")), captured(), Event::Token("x".into())]);
+        assert!(matches!(s, State::Streaming { .. }));
+        let (s, fx) = reduce(s, Event::Pressed { message: "next".into() });
+        assert!(matches!(fx.first(), Some(Effect::CancelAsk)), "{fx:?}");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Ask { .. })), "{fx:?}");
+        assert!(matches!(s, State::Asking { .. }), "{s:?}");
     }
 
     /// A conversation with one answer on screen.

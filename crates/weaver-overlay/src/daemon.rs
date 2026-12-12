@@ -423,6 +423,12 @@ impl Daemon {
                 Ok(())
             }
             Input::Press { x, y } => match self.view.press_at(x, y).inspect(|p| {
+                if std::env::var_os("WEAVER_OVERLAY_DEBUG").is_some() {
+                    eprintln!(
+                        "weaver-overlay: press ({x},{y}) card={:?} -> {p:?}",
+                        self.view.card_rect()
+                    );
+                }
                 // Any click on the card (or the orb) brings the keyboard back.
                 if !matches!(p, Press::Outside | Press::Pin | Press::Pinned { .. }) {
                     self.focus = self.focus.on(FocusEvent::CardClicked);

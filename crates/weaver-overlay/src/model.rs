@@ -197,6 +197,9 @@ pub fn parse_sse_line(line: &str) -> Result<Sse, String> {
     }
 }
 
+/// Longest silence allowed mid-stream (and before the first byte).
+const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// Stream a reply, calling `on_token` per chunk. Returns when the stream
 /// ends, fails, or `cancel` is set (then `Ok(false)`).
 pub fn stream(
@@ -211,6 +214,10 @@ pub fn stream(
         .header("Accept", "text/event-stream")
         .config()
         .http_status_as_error(false)
+        // A stalled tunnel must not leave a half-shown card waiting forever
+        // (its buttons do nothing until the reply ends): fail instead.
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_per_read(Some(STREAM_IDLE))
         .build()
         .send_json(body)
         .map_err(|e| format!("{url}: {e}"))?;

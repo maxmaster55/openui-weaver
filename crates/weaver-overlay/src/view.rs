@@ -1450,6 +1450,35 @@ mod tests {
     }
 
     #[test]
+    fn buttons_work_on_a_scrolled_tall_card() {
+        let mut items = String::new();
+        for i in 0..14 {
+            items.push_str(&format!("TextContent(\"{i}. Some long exercise text that wraps across the card width for a while.\"), "));
+        }
+        let reply = format!(
+            "root = Card([{items}Buttons([Button(\"Answers\", Action([@ToAssistant(\"answers please\")])), Button(\"Plain\")])])"
+        );
+        let mut v = View::new(1920, 1080);
+        // Where the user had dragged the card (rocky's saved state).
+        v.pin_card(Some((936.0, 111.0)));
+        v.show_reply(parse(&reply, library()), true).unwrap();
+        v.settle();
+        v.scroll_by(10_000.0);
+        v.settle();
+        // Hit-testing must use the rect the card is drawn in.
+        let drawn = v.card_rect().unwrap();
+        eprintln!("card {drawn:?}");
+        let card = v.card_rect().unwrap();
+        let hits: Vec<_> = (0..card.h as i32)
+            .rev()
+            .flat_map(|dy| [30.0, 150.0].map(|dx| v.press_at(card.x + dx, card.y + dy as f64).unwrap()))
+            .filter(|p| *p != Press::Card)
+            .collect();
+        assert!(hits.contains(&Press::ToAssistant("answers please".into())), "{hits:?}");
+        assert!(hits.contains(&Press::ToAssistant("Plain".into())), "{hits:?}");
+    }
+
+    #[test]
     fn to_assistant_button_returns_its_message() {
         let reply = "root = Card([TextContent(\"Wi-Fi is off.\"), Buttons([Button(\"Next step\", Action([@ToAssistant(\"show me the next step\")]))])])";
         let mut v = View::new(1280, 720);
