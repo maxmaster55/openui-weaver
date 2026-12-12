@@ -274,12 +274,17 @@ fn paint(n: &Node, rects: &[Rect], i: &mut usize, moved: (f64, f64), motion: &dy
             s.push_str("/>");
         }
         Look::Text { lines, ty, color, anchor } => {
-            let (x, a) = match anchor {
-                Anchor::Start => (r.x, "start"),
-                Anchor::Middle => (r.x + r.width / 2.0, "middle"),
-            };
             let lh = ty.line();
             for (li, line) in lines.iter().enumerate() {
+                // A line that starts in a right-to-left script reads from the
+                // right edge (SVG's `start` is the right end under `rtl`).
+                let rtl = crate::text::rtl(line);
+                let (x, a) = match anchor {
+                    Anchor::Start if rtl => (r.x + r.width, "start\" direction=\"rtl"),
+                    Anchor::Start => (r.x, "start"),
+                    Anchor::Middle if rtl => (r.x + r.width / 2.0, "middle\" direction=\"rtl"),
+                    Anchor::Middle => (r.x + r.width / 2.0, "middle"),
+                };
                 // Inter's ascender is 0.96875 em and its content box 1.2109 em; CSS centres that box in the line.
                 let base = r.y + li as f64 * lh + (lh - 1.2109 * ty.0) / 2.0 + 0.96875 * ty.0;
                 write!(

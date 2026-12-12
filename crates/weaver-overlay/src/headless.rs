@@ -33,7 +33,7 @@ pub struct RenderOptions {
 fn own_card(kind: &str, text: &str, question: &str) -> Result<Card, String> {
     let text = text.trim();
     Ok(match kind {
-        "prompt" => Card::Prompt { input: String::new(), question: None, selection: false },
+        "prompt" => Card::Prompt { input: text.to_owned(), question: None, selection: false },
         "permit" => {
             let action = crate::actions::PcAction::Run { cmd: text.to_owned(), cwd: None, why: None };
             Card::Permit { action: action.describe(), detail: action.detail(), always: action.always_label().into() }
