@@ -209,6 +209,10 @@ pub enum Event {
     AskFailed(String),
     /// A button or `@ToAssistant` action in the reply was pressed.
     Pressed { message: String },
+    /// A message button on a pinned widget: a new question about the pin.
+    /// `context` (the pin's source) goes to the model but does not decide
+    /// whether the screen is captured.
+    PinPressed { message: String, context: String, now: Instant },
     /// A button asked for a PC action.
     Requested(PcAction),
     Permit(Permit),
@@ -467,6 +471,23 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
             dismiss(state.into_turns(), asking)
         }
         (state, Event::Trigger { question, now }) => restart(question, continued(state, now), asking),
+        // No hide-and-capture unless the message is about the screen: hiding
+        // the overlay blinks every pin off and on.
+        (state, Event::PinPressed { message, context, now }) => {
+            let screen = needs_screen(&message);
+            let text = format!("{message}\n\n{context}");
+            let turns = continued(state, now);
+            let (s, mut fx) = if screen {
+                let fx = vec![Effect::HideOverlay, Effect::Capture { selection: false }];
+                (State::Capturing { turns, then: AfterCapture::Ask(text), task: None }, fx)
+            } else {
+                ask(turns, text, None, None, None)
+            };
+            if asking {
+                fx.insert(0, Effect::CancelAsk);
+            }
+            (s, fx)
+        }
         (state, Event::Fail(message)) => {
             let mut effects = Vec::new();
             if asking {
@@ -856,6 +877,16 @@ mod tests {
         assert!(matches!(fx.first(), Some(Effect::CancelAsk)), "{fx:?}");
         assert!(fx.iter().any(|e| matches!(e, Effect::Ask { .. })), "{fx:?}");
         assert!(matches!(s, State::Asking { .. }), "{s:?}");
+    }
+
+    #[test]
+    fn a_pin_button_asks_without_hiding_the_pins() {
+        let pressed = |m: &str| Event::PinPressed { message: m.into(), context: "a card".into(), now: Instant::now() };
+        let (s, fx) = reduce(State::idle(), pressed("hourly please"));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::HideOverlay | Effect::Capture { .. })), "{fx:?}");
+        assert!(matches!(s, State::Asking { .. }), "{s:?}");
+        let (_, fx) = reduce(State::idle(), pressed("what is on my screen"));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Capture { .. })), "{fx:?}");
     }
 
     /// A conversation with one answer on screen.

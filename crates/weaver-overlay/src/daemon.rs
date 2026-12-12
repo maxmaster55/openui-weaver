@@ -474,13 +474,13 @@ impl Daemon {
                 Ok(Press::Pin) => self.pin_now(),
                 Ok(Press::FromPin { id, message }) => {
                     self.view.pins.focus(None);
-                    let question = match self.view.pins.get(id) {
-                        Some(p) => format!("{message}\n\n(Pressed on a pinned card; the card was:\n{})", p.source),
-                        None => message,
+                    let context = match self.view.pins.get(id) {
+                        Some(p) => format!("(Pressed on a pinned card; the card was:\n{})", p.source),
+                        None => String::new(),
                     };
                     self.dirty = true;
                     self.sync_pins()?;
-                    self.engage(FocusEvent::Hotkey).event(Event::Trigger { question: Some(question), now: Instant::now() })
+                    self.engage(FocusEvent::Hotkey).event(Event::PinPressed { message, context, now: Instant::now() })
                 }
                 Ok(Press::Pinned { id, hit }) => {
                     match hit {
