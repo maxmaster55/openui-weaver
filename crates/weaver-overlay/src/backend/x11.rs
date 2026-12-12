@@ -9,27 +9,27 @@ use resvg::tiny_skia::Pixmap;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClipOrdering, MapState, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, MapState, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
     CreateWindowAux, EventMask, GrabMode, GrabStatus, ImageFormat, Keycode, ModMask, PropMode,
     Rectangle, SelectionNotifyEvent, SelectionRequestEvent, StackMode, VisualClass, Window, WindowClass,
     KEY_PRESS_EVENT, KEY_RELEASE_EVENT, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
     SELECTION_NOTIFY_EVENT,
 };
+use x11rb::protocol::xkb::ConnectionExt as _;
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::CURRENT_TIME;
 
+use super::xkb::Xkb;
 use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, Backend, Control, Desktop, Input, Rows, Trigger};
 use crate::actions::{self, MouseButton, PcAction};
 use crate::anchors::Rect;
-use crate::machine::{Key, Keyboard};
+use crate::machine::Keyboard;
 
 const XK_ESCAPE: u32 = 0xff1b;
 const XK_RETURN: u32 = 0xff0d;
-const XK_KP_ENTER: u32 = 0xff8d;
-const XK_BACKSPACE: u32 = 0xff08;
 
 /// A parsed hotkey like `Super+slash`.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,19 +74,6 @@ impl Hotkey {
     }
 }
 
-/// Keysym to overlay key. Latin-1 keysyms are their code point.
-pub fn key_of(keysym: u32) -> Option<Key> {
-    match keysym {
-        XK_ESCAPE => Some(Key::Escape),
-        XK_RETURN | XK_KP_ENTER => Some(Key::Enter),
-        XK_BACKSPACE => Some(Key::Backspace),
-        0x20..=0x7e | 0xa0..=0xff => char::from_u32(keysym).map(Key::Char),
-        // Unicode keysyms (0x01000000 + code point).
-        0x0100_0100..=0x0110_ffff => char::from_u32(keysym - 0x0100_0000).map(Key::Char),
-        _ => None,
-    }
-}
-
 pub struct X11 {
     conn: RustConnection,
     root: Window,
@@ -113,6 +100,25 @@ pub struct X11 {
     atom_atom: Atom,
     atom_property: Atom,
     clip_text: Option<String>,
+    atom_xkb_names: Atom,
+    xkb: Xkb,
+}
+
+/// `_XKB_RULES_NAMES`: rules, model, layout, variant, options, NUL-separated.
+fn read_xkb_names(conn: &RustConnection, root: Window, atom: Atom) -> Result<[String; 5], String> {
+    let reply = conn
+        .get_property(false, root, atom, AtomEnum::STRING, 0, 1024)
+        .map_err(|e| err("read _XKB_RULES_NAMES")(e.to_string()))?
+        .reply()
+        .map_err(|e| err("read _XKB_RULES_NAMES")(e.to_string()))?;
+    parse_xkb_names(&reply.value)
+        .ok_or_else(|| "X11: the root window has no _XKB_RULES_NAMES, so the keyboard layout is unknown".into())
+}
+
+fn parse_xkb_names(value: &[u8]) -> Option<[String; 5]> {
+    let mut parts = value.split(|&b| b == 0).map(|p| String::from_utf8_lossy(p).into_owned());
+    let names: [String; 5] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+    (!names[0].is_empty()).then_some(names)
 }
 
 fn err(what: &str) -> impl Fn(String) -> String + '_ {
@@ -268,6 +274,19 @@ impl X11 {
         let atom_string = AtomEnum::STRING.into();
         let atom_atom = AtomEnum::ATOM.into();
         let atom_property = intern(&conn, b"WEAVER_SEL")?;
+        let atom_xkb_names = intern(&conn, b"_XKB_RULES_NAMES")?;
+        // Become XKB-aware (group in key events) and hear layout changes.
+        let xkb_ok = conn
+            .xkb_use_extension(1, 0)
+            .map_err(|e| err("XKB")(e.to_string()))?
+            .reply()
+            .map_err(|e| err("XKB")(e.to_string()))?
+            .supported;
+        if !xkb_ok {
+            return Err("X11: the XKEYBOARD extension is missing, so the prompt can't follow the keyboard layout".into());
+        }
+        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE))
+            .map_err(|e| err("watch the keyboard layout")(e.to_string()))?;
 
         let mut x = X11 {
             max_request: conn.maximum_request_bytes(),
@@ -295,7 +314,10 @@ impl X11 {
             atom_atom,
             atom_property,
             clip_text: None,
+            atom_xkb_names,
+            xkb: Xkb::new("X11")?,
         };
+        x.load_keymap()?;
         x.set_input(&[])?;
         if let Some((code, mods, name)) = hk {
             for mods in lock_variants(mods) {
@@ -362,14 +384,11 @@ impl X11 {
         Ok(())
     }
 
-    fn keysym(&self, keycode: Keycode, state: u16) -> u32 {
-        let base = (keycode - self.min_keycode) as usize * self.per_keycode;
-        let shifted = state & u16::from(ModMask::SHIFT) != 0;
-        let syms = &self.keysyms[base..base + self.per_keycode];
-        match (shifted, syms.get(1)) {
-            (true, Some(&s)) if s != 0 => s,
-            _ => syms[0],
-        }
+    /// Compile the keymap the session uses (`_XKB_RULES_NAMES`, kept
+    /// current by setxkbmap and the desktop's layout settings).
+    fn load_keymap(&mut self) -> Result<(), String> {
+        let names = read_xkb_names(&self.conn, self.root, self.atom_xkb_names)?;
+        self.xkb.set_keymap_names(&names).map_err(|e| format!("X11: {e}"))
     }
 
     fn grab_escape(&mut self, on: bool) -> Result<(), String> {
@@ -510,18 +529,16 @@ impl Backend for X11 {
                     out.push(Input::Hotkey)
                 }
                 Event::KeyPress(k) => {
-                    let state = u16::from(k.state);
-                    let keysym = self.keysym(k.detail, state);
-                    let key = if state & u16::from(ModMask::CONTROL) != 0
-                        && matches!(key_of(keysym), Some(Key::Char('n' | 'N')))
-                    {
-                        Some(Key::NewChat)
-                    } else {
-                        key_of(keysym)
-                    };
-                    if let Some(key) = key {
+                    // XKB-aware clients get the effective modifiers and the
+                    // layout group (bits 13-14) in every key event.
+                    let state = u32::from(u16::from(k.state));
+                    self.xkb.update(state & 0xff, 0, 0, (state >> 13) & 3);
+                    if let Some(key) = self.xkb.key(u32::from(k.detail)) {
                         out.push(Input::Key(key));
                     }
+                }
+                Event::PropertyNotify(p) if p.window == self.root && p.atom == self.atom_xkb_names => {
+                    self.load_keymap()?
                 }
                 Event::ButtonPress(b) if b.detail == 1 => out.push(Input::Press {
                     x: b.event_x as f64,
@@ -872,11 +889,32 @@ impl Control for X11 {
     fn selected_text(&mut self) -> Option<String> {
         self.convert_selection(self.atom_primary)
     }
+
+    fn clipboard(&mut self) -> Option<String> {
+        self.convert_selection(self.atom_clipboard)
+            .or_else(|| self.convert_selection(self.atom_primary))
+    }
+
+    fn copy(&mut self, text: String) -> Result<(), String> {
+        self.clip_text = Some(text);
+        self.conn
+            .set_selection_owner(self.win, self.atom_clipboard, CURRENT_TIME)
+            .map_err(|e| err("own the clipboard")(e.to_string()))?;
+        self.flush()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xkb_rule_names_parse() {
+        let names = parse_xkb_names(b"evdev\0pc105\0us,ara\0,\0grp:alt_shift_toggle\0").unwrap();
+        assert_eq!(names[2], "us,ara");
+        assert_eq!(names[4], "grp:alt_shift_toggle");
+        assert!(parse_xkb_names(b"").is_none());
+    }
 
     #[test]
     fn hotkeys_parse() {
@@ -898,19 +936,5 @@ mod tests {
         assert_eq!(Hotkey::parse("Shift+Super+F23").unwrap().keysym, 0xffd4);
         assert!(Hotkey::parse("Hyper+slash").is_err());
         assert!(Hotkey::parse("Super+Banana").is_err());
-    }
-
-    #[test]
-    fn keysyms_map_to_keys() {
-        assert_eq!(key_of(0xff1b), Some(Key::Escape));
-        assert_eq!(key_of(0xff0d), Some(Key::Enter));
-        assert_eq!(key_of('Q' as u32), Some(Key::Char('Q')));
-        assert_eq!(key_of(0xe9), Some(Key::Char('é')));
-        assert_eq!(key_of(0x0100_20ac), Some(Key::Char('€')));
-        assert_eq!(
-            key_of(0xffe1),
-            None,
-            "Shift alone is not a key for the prompt"
-        );
     }
 }

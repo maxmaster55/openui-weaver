@@ -521,6 +521,14 @@ impl Daemon {
                 }
                 Ok(None)
             }
+            Effect::Copy(text) => {
+                self.backend.copy(text)?;
+                Ok(None)
+            }
+            Effect::Paste => Ok(self
+                .backend
+                .clipboard()
+                .map(|text| Event::Key(Key::Edit(crate::machine::Edit::Insert(text))))),
             Effect::Act(action) => {
                 let result = self.backend.act(&action);
                 if result.is_ok() {
@@ -685,7 +693,7 @@ impl Daemon {
                     .flatten();
                 self.view.set(
                     Card::Prompt {
-                        input: input.clone(),
+                        input: input.display(),
                         question,
                         selection: selection.is_some(),
                     },

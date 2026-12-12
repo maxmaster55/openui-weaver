@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use resvg::tiny_skia::Pixmap;
 
 use crate::actions::PcAction;
+pub use crate::edit::Edit;
+use crate::edit::TextInput;
 
 /// A captured screen. Shared, because a conversation keeps its latest shot
 /// while the view and the model request read it too.
@@ -47,11 +49,16 @@ impl Turn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
-    Backspace,
+    /// Caret, selection, deletion and undo in the prompt.
+    Edit(Edit),
     Enter,
     Escape,
     /// Ctrl+N: start a new chat.
     NewChat,
+    Copy,
+    Cut,
+    /// Ctrl+V / Shift+Insert: the daemon reads the clipboard and inserts it.
+    Paste,
 }
 
 /// How the overlay takes the keyboard while it is visible.
@@ -137,7 +144,7 @@ pub enum State {
     /// The user is typing a question into the overlay's prompt. `shot` is
     /// `None` for a follow-up: the screen is captured when it is sent, so
     /// the model sees what changed since the last answer.
-    Interacting { turns: Vec<Turn>, shot: Option<Shot>, input: String, selection: Option<String> },
+    Interacting { turns: Vec<Turn>, shot: Option<Shot>, input: TextInput, selection: Option<String> },
     /// The request is sent; no token has arrived yet.
     Asking { turns: Vec<Turn>, task: Option<Task> },
     /// Tokens are arriving and the UI builds itself from `reply`.
@@ -206,6 +213,10 @@ pub enum Effect {
     Run(PcAction),
     /// Kill the running command.
     KillRun,
+    /// Put the text on the clipboard.
+    Copy(String),
+    /// Read the clipboard and insert it into the prompt.
+    Paste,
 }
 
 impl State {
@@ -426,7 +437,7 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
 
         (S::Capturing { turns, then, task }, Event::Captured { shot, selection }) => match then {
             AfterCapture::Prompt => (
-                S::Interacting { turns, shot: Some(shot), input: String::new(), selection },
+                S::Interacting { turns, shot: Some(shot), input: TextInput::default(), selection },
                 vec![Effect::ShowOverlay(Keyboard::Exclusive)],
             ),
             AfterCapture::Ask(question) => {
@@ -441,16 +452,25 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
 
         (S::Interacting { turns, shot, mut input, selection }, Event::Key(key)) => match key {
             Key::Char(c) => {
-                input.push(c);
+                input.apply(Edit::Insert(c.to_string()));
                 (S::Interacting { turns, shot, input, selection }, vec![])
             }
-            Key::Backspace => {
-                input.pop();
+            Key::Edit(e) => {
+                input.apply(e);
                 (S::Interacting { turns, shot, input, selection }, vec![])
             }
+            Key::Copy => {
+                let copied = input.selected().map(Effect::Copy).into_iter().collect();
+                (S::Interacting { turns, shot, input, selection }, copied)
+            }
+            Key::Cut => {
+                let cut = input.cut().map(Effect::Copy).into_iter().collect();
+                (S::Interacting { turns, shot, input, selection }, cut)
+            }
+            Key::Paste => (S::Interacting { turns, shot, input, selection }, vec![Effect::Paste]),
             Key::NewChat => (S::Interacting { turns: Vec::new(), shot, input, selection }, vec![]),
-            Key::Enter if input.trim().is_empty() => (S::Interacting { turns, shot, input, selection }, vec![]),
-            Key::Enter => send(turns, shot, input, selection),
+            Key::Enter if input.text().trim().is_empty() => (S::Interacting { turns, shot, input, selection }, vec![]),
+            Key::Enter => send(turns, shot, input.text(), selection),
             Key::Escape => dismiss(turns, false),
         },
         (S::Interacting { shot, input, selection, .. }, Event::NewChat) => {
@@ -492,7 +512,7 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
         }
         (S::Showing { turns }, Event::Requested(action)) => propose(turns, action, Task::new()),
         (S::Showing { turns }, Event::Key(Key::Char(c))) => (
-            S::Interacting { turns, shot: None, input: c.to_string(), selection: None },
+            S::Interacting { turns, shot: None, input: TextInput::new(&c.to_string()), selection: None },
             vec![Effect::ShowOverlay(Keyboard::Exclusive)],
         ),
         (S::Showing { turns } | S::Error { turns, .. }, Event::Key(Key::Escape)) => dismiss(turns, false),
@@ -635,7 +655,7 @@ mod tests {
                 captured(),
                 Event::Key(Key::Char('h')),
                 Event::Key(Key::Char('x')),
-                Event::Key(Key::Backspace),
+                Event::Key(Key::Edit(Edit::Backspace { word: false })),
                 Event::Key(Key::Char('i')),
                 Event::Key(Key::Enter),
             ],
@@ -697,7 +717,7 @@ mod tests {
     #[test]
     fn typing_while_showing_starts_a_follow_up_that_recaptures() {
         let (s, fx) = reduce(answered(), Event::Key(Key::Char('w')));
-        assert!(matches!(&s, State::Interacting { shot: None, input, .. } if input == "w"));
+        assert!(matches!(&s, State::Interacting { shot: None, input, .. } if input.text() == "w"));
         assert!(matches!(fx[..], [Effect::ShowOverlay(Keyboard::Exclusive)]));
         assert_eq!(s.reply(), Some("x"), "the last answer stays on screen while typing");
         let (t, fx) = reduce(s.clone(), Event::Key(Key::Enter));
@@ -1030,5 +1050,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prompt_copy_cut_and_paste_ask_the_daemon() {
+        let s = State::Interacting { turns: vec![], shot: None, input: TextInput::new("hello"), selection: None };
+        let (s, fx) = reduce(s, Event::Key(Key::Copy));
+        assert!(fx.is_empty(), "nothing selected, nothing copied");
+        let (s, _) = reduce(s, Event::Key(Key::Edit(Edit::SelectAll)));
+        let (s, fx) = reduce(s, Event::Key(Key::Cut));
+        assert!(matches!(&fx[..], [Effect::Copy(t)] if t == "hello"));
+        assert!(matches!(&s, State::Interacting { input, .. } if input.is_empty()));
+        let (s, fx) = reduce(s, Event::Key(Key::Paste));
+        assert!(matches!(fx[..], [Effect::Paste]));
+        let (s, _) = reduce(s, Event::Key(Key::Edit(Edit::Insert("مرحبا".into()))));
+        assert!(matches!(&s, State::Interacting { input, .. } if input.text() == "مرحبا"));
     }
 }

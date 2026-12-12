@@ -12,6 +12,7 @@ use crate::machine::{Key, Keyboard};
 
 pub mod wayland;
 pub mod x11;
+pub mod xkb;
 
 /// Something the user did to the overlay (or the global hotkey).
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +57,10 @@ pub trait Control {
     fn act(&mut self, action: &PcAction) -> Result<(), String>;
     /// The PRIMARY selection (X11) or `wl-paste --primary`, best-effort.
     fn selected_text(&mut self) -> Option<String>;
+    /// CLIPBOARD text, else PRIMARY: what Ctrl+V pastes into the prompt.
+    fn clipboard(&mut self) -> Option<String>;
+    /// Own CLIPBOARD with `text` (the prompt's Ctrl+C / Ctrl+X).
+    fn copy(&mut self, text: String) -> Result<(), String>;
 }
 
 pub trait Backend: Control {

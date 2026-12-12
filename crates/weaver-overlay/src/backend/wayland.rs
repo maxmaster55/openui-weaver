@@ -3,10 +3,9 @@
 //! wlr-screencopy. There is no global hotkey on Wayland: the compositor
 //! binds a key to `weaver-overlay ask`.
 
-// The only module that may: it maps shared memory and calls libxkbcommon.
+// One of two modules that may (with `xkb`): it maps shared memory.
 #![allow(unsafe_code)]
 
-use std::ffi::c_char;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::null_mut;
 
@@ -36,15 +35,12 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
-use xkbcommon_dl::{
-    xkb_context, xkb_context_flags, xkb_keymap_compile_flags, xkb_keymap_format, xkb_state,
-    xkbcommon_option, XkbCommon,
-};
 
+use super::xkb::Xkb;
 use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, rgbx_to_pixmap, Backend, Control, Input, Rows, Trigger};
 use crate::actions::{MouseButton, PcAction};
 use crate::anchors::Rect;
-use crate::machine::{Key, Keyboard};
+use crate::machine::Keyboard;
 
 const BTN_LEFT: u32 = 0x110;
 
@@ -112,113 +108,21 @@ impl Drop for ShmFile {
     }
 }
 
-/// Keymap state for turning key events into [`Key`]s.
-struct Xkb {
-    lib: &'static XkbCommon,
-    ctx: *mut xkb_context,
-    state: *mut xkb_state,
-}
-
-impl Xkb {
-    fn new() -> Result<Xkb, String> {
-        let lib = xkbcommon_option().ok_or(
-            "Wayland: libxkbcommon.so.0 is not installed, so the prompt can't read the keyboard",
-        )?;
-        // SAFETY: plain constructor; checked for null.
-        let ctx = unsafe { (lib.xkb_context_new)(xkb_context_flags::XKB_CONTEXT_NO_FLAGS) };
-        if ctx.is_null() {
-            return Err("Wayland: xkb_context_new failed".into());
-        }
-        Ok(Xkb {
-            lib,
-            ctx,
-            state: null_mut(),
-        })
+/// Map the compositor's keymap fd and hand the text to xkb.
+fn load_keymap(xkb: &mut Xkb, fd: OwnedFd, size: usize) -> Result<(), String> {
+    if size == 0 {
+        return Err("Wayland: the compositor sent an empty keymap".into());
     }
-
-    fn set_keymap(&mut self, fd: OwnedFd, size: usize) -> Result<(), String> {
-        if size == 0 {
-            return Err("Wayland: the compositor sent an empty keymap".into());
-        }
-        // SAFETY: a private read-only mapping of `size` bytes of the fd.
-        let map = unsafe { mmap(null_mut(), size, ProtFlags::READ, MapFlags::PRIVATE, &fd, 0) }
-            .map_err(|e| err("mmap keymap")(e.to_string()))?;
-        // The protocol promises a trailing NUL; the length bound keeps xkb
-        // inside the mapping even when a compositor leaves it out.
-        // SAFETY: `size` readable bytes at `map`; xkb copies what it needs.
-        let keymap = unsafe {
-            let text = std::slice::from_raw_parts(map as *const u8, size);
-            let len = text.iter().position(|&b| b == 0).unwrap_or(size);
-            (self.lib.xkb_keymap_new_from_buffer)(
-                self.ctx,
-                map as *const c_char,
-                len,
-                xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
-                xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
-            )
-        };
-        // SAFETY: unmapping what we mapped above.
-        if let Err(e) = unsafe { munmap(map, size) } {
-            eprintln!("weaver-overlay: unmapping the keymap: {e}");
-        }
-        if keymap.is_null() {
-            return Err("Wayland: the compositor sent a keymap xkbcommon can't compile".into());
-        }
-        // SAFETY: keymap is valid; the state holds its own reference.
-        unsafe {
-            if !self.state.is_null() {
-                (self.lib.xkb_state_unref)(self.state);
-            }
-            self.state = (self.lib.xkb_state_new)(keymap);
-            (self.lib.xkb_keymap_unref)(keymap);
-        }
-        Ok(())
+    // SAFETY: a private read-only mapping of `size` bytes of the fd.
+    let map = unsafe { mmap(null_mut(), size, ProtFlags::READ, MapFlags::PRIVATE, &fd, 0) }
+        .map_err(|e| err("mmap keymap")(e.to_string()))?;
+    // SAFETY: `size` readable bytes at `map`; xkb copies what it needs.
+    let loaded = xkb.set_keymap_text(unsafe { std::slice::from_raw_parts(map as *const u8, size) });
+    // SAFETY: unmapping what we mapped above.
+    if let Err(e) = unsafe { munmap(map, size) } {
+        eprintln!("weaver-overlay: unmapping the keymap: {e}");
     }
-
-    fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
-        if !self.state.is_null() {
-            // SAFETY: state is valid while non-null.
-            unsafe {
-                (self.lib.xkb_state_update_mask)(
-                    self.state, depressed, latched, locked, 0, 0, group,
-                )
-            };
-        }
-    }
-
-    fn key(&self, evdev: u32) -> Option<Key> {
-        if self.state.is_null() {
-            return None;
-        }
-        let code = evdev + 8;
-        // SAFETY: state is valid while non-null.
-        let (sym, ch) = unsafe {
-            (
-                (self.lib.xkb_state_key_get_one_sym)(self.state, code),
-                (self.lib.xkb_state_key_get_utf32)(self.state, code),
-            )
-        };
-        match sym {
-            0xff1b => Some(Key::Escape),
-            0xff0d | 0xff8d => Some(Key::Enter),
-            0xff08 => Some(Key::Backspace),
-            _ => char::from_u32(ch)
-                .filter(|c| !c.is_control())
-                .map(Key::Char),
-        }
-    }
-}
-
-impl Drop for Xkb {
-    fn drop(&mut self) {
-        // SAFETY: releasing references we own.
-        unsafe {
-            if !self.state.is_null() {
-                (self.lib.xkb_state_unref)(self.state);
-            }
-            (self.lib.xkb_context_unref)(self.ctx);
-        }
-    }
+    loaded.map_err(|e| format!("Wayland: {e}"))
 }
 
 /// A screencopy in flight.
@@ -312,7 +216,7 @@ impl Wayland {
         let output: WlOutput = bind::<_>(&globals, &qh, 1..=4, "wl_output")?;
         let seat: Option<WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
         let st = St {
-            xkb: Xkb::new()?,
+            xkb: Xkb::new("Wayland")?,
             configured: None,
             closed: false,
             busy: [false; 2],
@@ -852,7 +756,7 @@ impl Dispatch<WlKeyboard, ()> for St {
                 fd,
                 size,
             } => {
-                if let Err(e) = st.xkb.set_keymap(fd, size as usize) {
+                if let Err(e) = load_keymap(&mut st.xkb, fd, size as usize) {
                     st.keyboard_error = Some(e);
                 }
             }
@@ -864,7 +768,7 @@ impl Dispatch<WlKeyboard, ()> for St {
                 ..
             } => st
                 .xkb
-                .modifiers(mods_depressed, mods_latched, mods_locked, group),
+                .update(mods_depressed, mods_latched, mods_locked, group),
             wl_keyboard::Event::Key {
                 key,
                 state: WEnum::Value(wl_keyboard::KeyState::Pressed),
@@ -970,22 +874,39 @@ impl Control for Wayland {
     }
 
     fn selected_text(&mut self) -> Option<String> {
-        if !have_bin("wl-paste") {
-            return None;
-        }
-        let out = std::process::Command::new("wl-paste")
-            .args(["--primary", "--no-newline"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-        if s.chars().count() > 2000 {
-            s = s.chars().take(2000).collect();
-        }
-        (!s.is_empty()).then_some(s)
+        wl_paste(&["--primary"])
     }
+
+    fn clipboard(&mut self) -> Option<String> {
+        wl_paste(&[]).or_else(|| wl_paste(&["--primary"]))
+    }
+
+    fn copy(&mut self, text: String) -> Result<(), String> {
+        if !have_bin("wl-copy") {
+            return Err("Wayland: `wl-copy` is not on PATH, so the prompt cannot copy".into());
+        }
+        run_bin("wl-copy", &[], Some(&text))
+    }
+}
+
+/// `wl-paste` text (best-effort, capped at 2000 chars), if any.
+fn wl_paste(args: &[&str]) -> Option<String> {
+    if !have_bin("wl-paste") {
+        return None;
+    }
+    let out = std::process::Command::new("wl-paste")
+        .args(args)
+        .args(["--no-newline", "--type", "text"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    if s.chars().count() > 2000 {
+        s = s.chars().take(2000).collect();
+    }
+    (!s.is_empty()).then_some(s)
 }
 
 #[cfg(test)]

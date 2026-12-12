@@ -173,7 +173,7 @@ impl Card {
             Card::None | Card::Reply => None,
             Card::Prompt { input, question, selection } => {
                 let sub = question.as_deref().map_or("null".into(), |q| lit(&format!("Follow-up to: {q}")));
-                let value = if input.is_empty() { String::new() } else { format!("{input}▏") };
+                let value = input.clone();
                 let mut items = vec![format!("CardHeader(\"Ask anything\", {sub})")];
                 if *selection {
                     items.push(hint("Using your selected text"));
