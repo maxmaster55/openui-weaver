@@ -56,10 +56,48 @@ impl UiSource {
         match (&result.root, issues.is_empty()) {
             _ if result.incomplete => Err("the reply stops mid-statement".into()),
             (_, false) => Err(issues.join("; ")),
-            (None, true) => Err("the reply holds no UI".into()),
+            (None, true) => prose_card(&self.text).ok_or_else(|| "the reply holds no UI".into()),
             (Some(_), true) => Ok(result),
         }
     }
+}
+
+/// A reply in plain prose (no statements) still answers the question: show it
+/// as a text card instead of failing.
+fn prose_card(text: &str) -> Option<ParseResult> {
+    let body: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("```"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let paras: Vec<String> = body
+        .split("\n\n")
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("TextContent({})", lit(&p.replace("**", ""))))
+        .collect();
+    let src = format!("root = Card([{}])", paras.join(", "));
+    let result = StreamParser::new(crate::library::library()).push(&src, true);
+    result.root.is_some().then_some(result)
+}
+
+/// An OpenUI string literal.
+fn lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Parse a whole reply at once, as streaming it would.
@@ -86,6 +124,13 @@ mod tests {
         assert!(parsed > 0);
         assert!(src.take().is_none(), "nothing new, nothing parsed");
         assert!(src.finish().unwrap().root.is_some());
+    }
+
+    #[test]
+    fn prose_reply_becomes_a_text_card() {
+        let r = whole("Sure! The **capital** is \"Cairo\".\n\nAnything else?").unwrap();
+        assert!(r.root.is_some());
+        assert!(whole("   ").is_err());
     }
 
     #[test]
