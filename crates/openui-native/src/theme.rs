@@ -94,6 +94,8 @@ pub const SUNK: Color = hex("#fdfdfd", 0.04);
 pub const ELEVATED: Color = hex("#fdfdfd", 0.08);
 pub const BORDER: Color = hex("#fdfdfd", 0.06);
 pub const BORDER_INTERACTIVE: Color = hex("#fdfdfd", 0.12);
+/// A focused field's border: a touch stronger than at rest, never the accent.
+pub const BORDER_FOCUSED: Color = hex("#fdfdfd", 0.2);
 pub const TEXT: Color = hex("#fafafa", 1.0);
 pub const TEXT_SECONDARY: Color = hex("#fafafa", 0.6);
 pub const TEXT_DISABLED: Color = hex("#fafafa", 0.4);
@@ -106,13 +108,14 @@ pub const TEXT_SUCCESS: Color = hex("#4ade80", 1.0);
 pub const TEXT_INFO: Color = hex("#60a5fa", 1.0);
 /// Each dark token and its light-theme value (`openui-defaults.scss` `:root`).
 /// Tokens missing here (accent, chart, tinted backgrounds) are the same in both.
-const LIGHT_OF: [(Color, Color); 13] = [
+const LIGHT_OF: [(Color, Color); 14] = [
     (SURFACE, hex("#fdfdfd", 0.9)),
     (POPOVER, hex("#fdfdfd", 1.0)),
     (SUNK, hex("#030303", 0.04)),
     (ELEVATED, hex("#030303", 0.08)),
     (BORDER, hex("#030303", 0.06)),
     (BORDER_INTERACTIVE, hex("#030303", 0.12)),
+    (BORDER_FOCUSED, hex("#030303", 0.2)),
     (TEXT, hex("#030303", 1.0)),
     (TEXT_SECONDARY, hex("#030303", 0.6)),
     (TEXT_DISABLED, hex("#030303", 0.4)),

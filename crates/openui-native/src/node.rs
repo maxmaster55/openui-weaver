@@ -44,11 +44,22 @@ pub enum Anchor {
     Middle,
 }
 
+/// A text cursor in a [`Look::Text`]: before the first logical character
+/// (over a placeholder) or after the last one, in the given colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Caret {
+    Start(Color),
+    End(Color),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Look {
     None,
     Box { fill: Option<Color>, stroke: Option<Color>, radius: f64 },
-    Text { lines: Vec<String>, ty: Type, color: Color, anchor: Anchor },
+    /// Lines in logical order; painting reorders them (UAX #9). A line
+    /// whose paragraph is right-to-left aligns to the right edge. With
+    /// `caret`, a text cursor follows the last line's last character.
+    Text { lines: Vec<String>, ty: Type, color: Color, anchor: Anchor, caret: Option<Caret> },
     /// A complete `<svg>` document drawn at the node's origin.
     Svg(String),
 }
@@ -79,14 +90,25 @@ impl Node {
     pub fn text(s: &str, ty: Type, color: Color, max: f64) -> Node {
         let f = fonts().expect("fonts are checked when a Surface is created");
         let lines = f.wrap(s, ty.0, ty.2, max.max(1.0));
-        let w = lines.iter().map(|l| f.width(l, ty.0, ty.2)).fold(0.0, f64::max).ceil().min(max.max(1.0));
+        // Right-to-left text takes the whole width so it can sit on the right.
+        let w = if lines.iter().any(|l| crate::text::rtl(l)) {
+            max.max(1.0)
+        } else {
+            lines.iter().map(|l| f.width(l, ty.0, ty.2)).fold(0.0, f64::max).ceil().min(max.max(1.0))
+        };
         let h = ty.line() * lines.len() as f64;
-        Node::new(Style::new().content(w, h), Look::Text { lines, ty, color, anchor: Anchor::Start })
+        Node::new(Style::new().content(w, h), Look::Text { lines, ty, color, anchor: Anchor::Start, caret: None })
     }
     /// One unwrapped line.
     pub fn label(s: &str, ty: Type, color: Color) -> Node {
         let w = text_width(s, ty).ceil();
-        Node::new(Style::new().content(w, ty.line()), Look::Text { lines: vec![s.to_string()], ty, color, anchor: Anchor::Start })
+        Node::new(Style::new().content(w, ty.line()), Look::Text { lines: vec![s.to_string()], ty, color, anchor: Anchor::Start, caret: None })
+    }
+    /// Lines already wrapped, filling `w` (a text field's content box),
+    /// each aligned by its direction, with an optional caret.
+    pub fn lines(lines: Vec<String>, ty: Type, color: Color, w: f64, caret: Option<Caret>) -> Node {
+        let h = ty.line() * lines.len().max(1) as f64;
+        Node::new(Style::new().size(w, h), Look::Text { lines, ty, color, anchor: Anchor::Start, caret })
     }
     pub fn svg(svg: String, w: f64, h: f64) -> Node {
         Node::new(Style::new().size(w, h), Look::Svg(svg))
@@ -133,6 +155,14 @@ impl Placed {
     }
 
     /// Every keyed node with its rectangle.
+    /// Some text shows a caret, so frames keep coming while it blinks.
+    pub fn has_caret(&self) -> bool {
+        fn walk(n: &Node) -> bool {
+            matches!(n.look, Look::Text { caret: Some(_), .. }) || n.children.iter().any(walk)
+        }
+        walk(&self.root)
+    }
+
     pub fn keyed(&self) -> Vec<(String, Rect)> {
         let mut out = Vec::new();
         walk(&self.root, &mut 0, &mut |n, i| {
@@ -188,6 +218,10 @@ pub trait MotionView {
     fn rect(&self, key: &str) -> Option<Rect>;
     /// Reveal progress 0..=1.
     fn reveal(&self, key: &str) -> f64;
+    /// Opacity of text carets now (they blink).
+    fn caret(&self) -> f64 {
+        1.0
+    }
 }
 
 /// Everything at rest: golden renders and settled frames.
@@ -225,6 +259,11 @@ pub fn esc(s: &str) -> String {
 }
 
 const WRITE: &str = "writing to a String cannot fail";
+
+/// Width of a text caret.
+const CARET_W: f64 = 1.5;
+/// Room between a caret and the letter it follows.
+const CARET_GAP: f64 = 1.0;
 
 /// How far a revealed node rises as it fades in.
 const REVEAL_RISE: f64 = 6.0;
@@ -273,30 +312,64 @@ fn paint(n: &Node, rects: &[Rect], i: &mut usize, moved: (f64, f64), motion: &dy
             }
             s.push_str("/>");
         }
-        Look::Text { lines, ty, color, anchor } => {
+        Look::Text { lines, ty, color, anchor, caret } => {
+            let f = fonts().expect("fonts are checked when a Surface is created");
             let lh = ty.line();
-            for (li, line) in lines.iter().enumerate() {
-                // A line that starts in a right-to-left script reads from the
-                // right edge (SVG's `start` is the right end under `rtl`).
-                let rtl = crate::text::rtl(line);
-                let (x, a) = match anchor {
-                    Anchor::Start if rtl => (r.x + r.width, "start\" direction=\"rtl"),
-                    Anchor::Start => (r.x, "start"),
-                    Anchor::Middle if rtl => (r.x + r.width / 2.0, "middle\" direction=\"rtl"),
-                    Anchor::Middle => (r.x + r.width / 2.0, "middle"),
+            let shown: Vec<_> = if lines.is_empty() { vec![String::new()] } else { lines.clone() };
+            for (li, text) in shown.iter().enumerate() {
+                let line = f.line(text, ty.0, ty.2);
+                let left = match anchor {
+                    Anchor::Start if line.rtl => r.x + r.width - line.width,
+                    Anchor::Start => r.x,
+                    Anchor::Middle => r.x + (r.width - line.width) / 2.0,
                 };
                 // Inter's ascender is 0.96875 em and its content box 1.2109 em; CSS centres that box in the line.
-                let base = r.y + li as f64 * lh + (lh - 1.2109 * ty.0) / 2.0 + 0.96875 * ty.0;
-                write!(
-                    s,
-                    r#"<text x="{x:.2}" y="{base:.2}" font-family="{FAMILY}" font-size="{}" font-weight="{}" letter-spacing="{:.3}" text-anchor="{a}" {}>{}</text>"#,
-                    ty.0,
-                    ty.2.css(),
-                    TRACKING_EM * ty.0,
-                    color.fill_attr(),
-                    esc(line)
-                )
-                .expect(WRITE);
+                let top = r.y + li as f64 * lh;
+                let base = top + (lh - 1.2109 * ty.0) / 2.0 + 0.96875 * ty.0;
+                // One <text> per direction run, placed where UAX #9 puts it;
+                // `direction` only makes usvg shape the run's neutrals (end
+                // punctuation, mirrored brackets) as the run reads. usvg drops
+                // or misplaces spaces at a run's ends, so they are left out
+                // and stepped over: a run's logical start is its right side
+                // when it reads right to left.
+                for run in &line.runs {
+                    let body = run.text.trim_matches(' ');
+                    if body.is_empty() {
+                        continue;
+                    }
+                    let lead = f.width(&run.text[..run.text.len() - run.text.trim_start_matches(' ').len()], ty.0, ty.2);
+                    let dir = if run.rtl { r#" direction="rtl""# } else { "" };
+                    let (x, a) = if run.rtl { (left + run.x + run.width - lead, "end") } else { (left + run.x + lead, "start") };
+                    write!(
+                        s,
+                        r#"<text x="{x:.2}" y="{base:.2}" font-family="{FAMILY}" font-size="{}" font-weight="{}" letter-spacing="{:.3}" text-anchor="{a}"{dir} xml:space="preserve" {}>{}</text>"#,
+                        ty.0,
+                        ty.2.css(),
+                        TRACKING_EM * ty.0,
+                        color.fill_attr(),
+                        esc(body)
+                    )
+                    .expect(WRITE);
+                }
+                let at = match caret {
+                    Some(Caret::End(c)) if li + 1 == shown.len() => Some((c, line.end, line.end_rtl)),
+                    Some(Caret::Start(c)) if li == 0 => Some((c, if line.rtl { line.width } else { 0.0 }, line.rtl)),
+                    _ => None,
+                };
+                if let Some((c, end, end_rtl)) = at {
+                    let alpha = motion.caret().clamp(0.0, 1.0);
+                    let h = (1.25 * ty.0).min(lh);
+                    // After the last letter: on its right, or on its left in right-to-left text; inside the box.
+                    let x = if end_rtl { left + end - CARET_W - CARET_GAP } else { left + end + CARET_GAP };
+                    let x = x.clamp(r.x, (r.x + r.width - CARET_W).max(r.x));
+                    write!(
+                        s,
+                        r#"<rect x="{x:.2}" y="{:.2}" width="{CARET_W}" height="{h:.2}" {} opacity="{alpha:.3}"/>"#,
+                        top + (lh - h) / 2.0,
+                        c.fill_attr()
+                    )
+                    .expect(WRITE);
+                }
             }
         }
         Look::Svg(doc) => {

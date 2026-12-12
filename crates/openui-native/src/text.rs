@@ -143,6 +143,37 @@ pub fn rtl(s: &str) -> bool {
         .is_some_and(|c| c != L)
 }
 
+/// One direction run of a [`Line`], positioned from the line's left edge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    /// The run's characters in logical order, format characters removed
+    /// (the bidi they asked for is already applied).
+    pub text: String,
+    pub x: f64,
+    pub width: f64,
+    pub rtl: bool,
+}
+
+/// A line reordered for display (UAX #9): its runs left to right.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub runs: Vec<Run>,
+    pub width: f64,
+    /// The paragraph direction: the line aligns and starts from the right.
+    pub rtl: bool,
+    /// Where a caret after the last logical character goes, from the left
+    /// edge: the trailing side of that character, which for a right-to-left
+    /// one is its left side.
+    pub end: f64,
+    /// That character reads right to left: the caret sits left of `end`.
+    pub end_rtl: bool,
+}
+
+/// Right-to-left and left-to-right marks: a wrapped line of a paragraph
+/// keeps the paragraph's direction even when it starts with the other script.
+const RLM: char = '\u{200f}';
+const LRM: char = '\u{200e}';
+
 impl Shared {
     fn has(&self, id: fontdb::ID, c: char) -> bool {
         self.db
@@ -277,8 +308,40 @@ impl Fonts {
         total
     }
 
+    /// `line` (no `\n`) reordered into direction runs, each measured as it
+    /// is drawn. The paragraph direction is [`rtl`] of the line.
+    pub fn line(&self, line: &str, px: f64, w: Weight) -> Line {
+        use unicode_bidi::{BidiInfo, Level};
+        let para_rtl = rtl(line);
+        let level = if para_rtl { Level::rtl() } else { Level::ltr() };
+        let info = BidiInfo::new(line, Some(level));
+        let mut runs = Vec::new();
+        let mut x = 0.0;
+        let mut end = None;
+        let last = line.char_indices().filter(|(_, c)| !invisible(*c)).map(|(i, _)| i).next_back();
+        if let Some(para) = info.paragraphs.first() {
+            let (levels, visual) = info.visual_runs(para, para.range.clone());
+            for range in visual {
+                let run_rtl = levels[range.start].is_rtl();
+                let text: String = line[range.clone()].chars().filter(|c| !invisible(*c)).collect();
+                let width = self.width(&text, px, w);
+                if last.is_some_and(|i| range.contains(&i)) {
+                    end = Some((if run_rtl { x } else { x + width }, run_rtl));
+                }
+                if !text.is_empty() {
+                    runs.push(Run { text, x, width, rtl: run_rtl });
+                }
+                x += width;
+            }
+        }
+        // Nothing visible yet: the caret waits where the first letter will go.
+        let (end, end_rtl) = end.unwrap_or((if para_rtl { x } else { 0.0 }, para_rtl));
+        Line { runs, width: x, rtl: para_rtl, end, end_rtl }
+    }
+
     /// Break `s` into lines no wider than `max`, at spaces; a word longer
-    /// than a line is broken between characters. `\n` always breaks.
+    /// than a line is broken between characters. `\n` always breaks. Lines
+    /// keep their paragraph's direction (see [`Fonts::line`]).
     pub(crate) fn wrap(&self, s: &str, px: f64, w: Weight, max: f64) -> Vec<String> {
         let advance = self.advances(px, w);
         let width = |t: &str| -> f64 {
@@ -287,6 +350,7 @@ impl Fonts {
         let space = width(" ");
         let mut lines = Vec::new();
         for para in s.split('\n') {
+            let first = lines.len();
             let mut line = String::new();
             let mut used = 0.0;
             for word in para.split_whitespace() {
@@ -315,6 +379,12 @@ impl Fonts {
                 }
             }
             lines.push(line);
+            let para_rtl = rtl(para);
+            for l in &mut lines[first..] {
+                if rtl(l) != para_rtl {
+                    l.insert(0, if para_rtl { RLM } else { LRM });
+                }
+            }
         }
         lines
     }
@@ -370,6 +440,27 @@ mod tests {
         assert_eq!(f.width("\u{2067}\u{2069}", 16.0, Weight::Regular), 0.0);
         let lines = f.wrap("ما هو الطقس في القاهرة اليوم", 16.0, Weight::Regular, 90.0);
         assert!(lines.len() > 1 && lines.iter().all(|l| f.width(l, 16.0, Weight::Regular) <= 90.0), "{lines:?}");
+    }
+
+    #[test]
+    fn mixed_lines_are_reordered_and_wrapped_lines_keep_their_direction() {
+        let f = fonts().unwrap();
+        let w = Weight::Regular;
+        let line = f.line("اكتب كلمة السر لـ sudo من فضلك", 16.0, w);
+        assert!(line.rtl);
+        let order: Vec<&str> = line.runs.iter().map(|r| r.text.trim()).collect();
+        assert_eq!(order, ["من فضلك", "sudo", "اكتب كلمة السر لـ"], "left to right");
+        assert!(line.runs.windows(2).all(|p| (p[0].x + p[0].width - p[1].x).abs() < 1e-9));
+        // The last letter reads right to left, so the caret goes on its left.
+        assert!(line.end_rtl && line.end.abs() < 1e-9, "{line:?}");
+        let latin = f.line("hello world", 16.0, w);
+        assert!(!latin.rtl && !latin.end_rtl && (latin.end - latin.width).abs() < 1e-9);
+        let ends_latin = f.line("كلمة sudo", 16.0, w);
+        assert!(!ends_latin.end_rtl && (ends_latin.end - ends_latin.runs[0].width).abs() < 1e-9, "{ends_latin:?}");
+        // A wrapped line that starts with a Latin word stays right to left.
+        let lines = f.wrap("كلمة السر sudo password please", 16.0, w, 80.0);
+        assert!(lines.len() > 1 && lines.iter().all(|l| rtl(l)), "{lines:?}");
+        assert!(lines.iter().all(|l| f.width(l, 16.0, w) <= 80.0), "{lines:?}");
     }
 
     #[test]

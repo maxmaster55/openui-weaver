@@ -77,6 +77,31 @@ struct Motion {
     layout: AnimatedLayout<String>,
     reveal: HashMap<String, Animated<f64>>,
     numbers: HashMap<String, Animated<f64>>,
+    /// Seconds since the text last changed; drives the caret blink.
+    since_edit: f64,
+}
+
+/// A caret stays lit this long after typing, then blinks with this period.
+const CARET_HOLD: f64 = 0.5;
+const CARET_PERIOD: f64 = 1.06;
+
+/// Caret opacity `t` seconds after the last edit: on, then a soft square wave.
+fn caret_alpha(t: f64) -> f64 {
+    if t < CARET_HOLD {
+        return 1.0;
+    }
+    let phase = ((t - CARET_HOLD) / CARET_PERIOD).fract();
+    // Half on, half off, with a short fade at each edge.
+    let edge = 0.08;
+    if phase < 0.5 - edge {
+        1.0
+    } else if phase < 0.5 {
+        (0.5 - phase) / edge
+    } else if phase < 1.0 - edge {
+        0.0
+    } else {
+        (phase - (1.0 - edge)) / edge
+    }
 }
 
 impl MotionView for Motion {
@@ -85,6 +110,9 @@ impl MotionView for Motion {
     }
     fn reveal(&self, key: &str) -> f64 {
         self.reveal.get(key).map_or(1.0, Animated::value)
+    }
+    fn caret(&self) -> f64 {
+        caret_alpha(self.since_edit)
     }
 }
 
@@ -145,6 +173,7 @@ impl Surface {
             layout: AnimatedLayout::with_spring(motion::ui()),
             reveal: HashMap::new(),
             numbers: HashMap::new(),
+            since_edit: 0.0,
         });
         let mut s = Surface {
             library,
@@ -170,6 +199,7 @@ impl Surface {
     /// A newer parse of the same reply (streaming): keeps focus, tabs, the user's
     /// writes and every spring.
     pub fn update(&mut self, result: ParseResult) {
+        self.wake_caret();
         self.issues = issues(&result);
         self.runtime = Runtime::mount(result, self.library, &[], self.tools.as_mut());
         let edits = std::mem::take(&mut self.edits);
@@ -304,10 +334,21 @@ impl Surface {
         }
     }
 
-    /// Steps the springs; true while anything still moves.
+    /// The caret shows solid again: the text or focus just changed.
+    fn wake_caret(&mut self) {
+        if let Some(m) = &mut self.motion {
+            m.since_edit = 0.0;
+        }
+    }
+
+    /// Steps the springs and the caret blink; true while anything still moves.
     pub fn advance(&mut self, dt: f64) -> bool {
         let Some(m) = &mut self.motion else { return false };
         let mut moving = m.layout.advance(dt);
+        let before = caret_alpha(m.since_edit);
+        m.since_edit += dt;
+        let blinking = self.placed.has_caret();
+        let blinked = blinking && (caret_alpha(m.since_edit) - before).abs() > 1e-3;
         for a in m.reveal.values_mut() {
             moving |= a.advance(dt);
         }
@@ -317,10 +358,10 @@ impl Surface {
         }
         if counting {
             self.relayout();
-        } else if moving {
+        } else if moving || blinked {
             self.dirty = true;
         }
-        moving || counting
+        moving || counting || blinking
     }
 
     /// Jump every spring to rest.
@@ -336,6 +377,7 @@ impl Surface {
 
     /// A press at `(x, y)` (surface pixels): returns the conversation events it raised.
     pub fn press(&mut self, x: f64, y: f64) -> Vec<ActionEvent> {
+        self.wake_caret();
         let hit = self.placed.hit_at(x, y).map(|(h, r)| (h.clone(), r));
         self.focus = std::mem::take(&mut self.focus).reduce(&Event::Press(hit.as_ref().map(|(h, _)| h.clone())));
         let mut events = Vec::new();
@@ -400,6 +442,7 @@ impl Surface {
 
     /// A key for the focused field.
     pub fn key(&mut self, key: Key) {
+        self.wake_caret();
         if let Focus::Editing { field } = &self.focus {
             let field = field.clone();
             let mut text = match self.value(&field) {

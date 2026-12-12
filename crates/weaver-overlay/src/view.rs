@@ -194,7 +194,8 @@ impl Card {
             Card::None | Card::Reply => None,
             Card::Prompt { input, question, selection } => {
                 let sub = question.as_deref().map_or("null".into(), |q| lit(&format!("Follow-up to: {q}")));
-                let value = if input.is_empty() { String::new() } else { format!("{input}▏") };
+                // The prompt always has the keyboard: its caret shows even over the placeholder.
+                let value = format!("{input}▏");
                 let mut items = vec![format!("CardHeader(\"Ask anything\", {sub})")];
                 if *selection {
                     items.push(hint("Using your selected text"));
