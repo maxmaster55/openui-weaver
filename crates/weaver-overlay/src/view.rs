@@ -24,6 +24,7 @@ use crate::ball::OrbState;
 use crate::errors::friendly;
 use crate::machine::Permit;
 use crate::library::{library, ANCHORS};
+use crate::drag;
 use crate::machine::Shot;
 
 /// The card's opacity while the user works elsewhere.
@@ -290,6 +291,8 @@ pub struct View {
     /// How far a card taller than the screen allows is scrolled.
     scroll: f64,
     card_at: (f64, f64),
+    /// Where the user dragged the card to (top-left), if anywhere.
+    card_pin: Option<(f64, f64)>,
     card_alpha: Animated<f64>,
     /// Dark (0) to light (1) tokens, cross-faded when the scheme changes.
     light: Animated<f64>,
@@ -384,6 +387,7 @@ impl View {
             card_w: Animated::resting(CARD_W, motion::ui()),
             scroll: 0.0,
             card_at: (0.0, 0.0),
+            card_pin: None,
             card_alpha: Animated::resting(0.0, motion::ui()),
             light: Animated::resting(0.0, motion::ui()),
             backdrop: None,
@@ -632,12 +636,43 @@ impl View {
     /// where cards open.
     fn card_home(&self, side: f64) -> Rect {
         let (sw, sh) = (f64::from(self.width), f64::from(self.height));
+        if let Some((x, y)) = self.card_pin {
+            return Rect { x, y, w: side, h: side };
+        }
         Rect { x: (sw - side) / 2.0, y: (sh / 3.0 - side / 2.0).max(GAP), w: side, h: side }
     }
 
     /// Fade everything out (Escape).
     pub fn fade_out(&mut self) {
         self.opacity.set_target(0.0);
+    }
+
+    /// Put the card's top-left at `pin` from now on (`None`: back to where
+    /// cards open by themselves).
+    pub fn pin_card(&mut self, pin: Option<(f64, f64)>) {
+        self.card_pin = pin;
+        self.card_at = self.place_card();
+    }
+
+    /// The card's top-left and size, if it is up.
+    pub fn card_box(&self) -> Option<((f64, f64), (f64, f64))> {
+        self.card_rect().map(|r| ((r.x, r.y), (r.w, r.h)))
+    }
+
+    /// The ball's square in its corner (top-left and size), if it is up.
+    pub fn ball_box(&self) -> Option<((f64, f64), (f64, f64))> {
+        self.ball.as_ref().filter(|b| b.up()).map(|b| ((b.to.x, b.to.y), (b.to.w, b.to.h)))
+    }
+
+    /// Move the ball's square (dragging it).
+    pub fn move_ball(&mut self, at: (f64, f64)) {
+        if let Some(b) = &mut self.ball {
+            (b.to.x, b.to.y) = at;
+        }
+    }
+
+    pub fn screen(&self) -> (f64, f64) {
+        (f64::from(self.width), f64::from(self.height))
     }
 
     /// Step the card back (or forward again) while the user works elsewhere.
@@ -734,6 +769,9 @@ impl View {
     fn place_card(&self) -> (f64, f64) {
         let (sw, sh) = (f64::from(self.width), f64::from(self.height));
         let h = self.card_h.target();
+        if let Some(pin) = self.card_pin {
+            return drag::clamp(pin, (self.card_w.value(), h), (sw, sh));
+        }
         let (goal, w) = (self.card_w.target(), self.card_w.value());
         let bounds = self.anchors.iter().map(|d| d.anchor.bounds()).reduce(|a, b| a.union(&b));
         let Some(b) = bounds else {

@@ -20,6 +20,7 @@ use crate::actions::{self, PcAction};
 use crate::anchors::{Anchor, AnchorShape, Point, Rect};
 use crate::backend::{self, Backend, Input, Trigger};
 use crate::ball::{self, Activity, Ball, BallOptions, Scene};
+use crate::drag::{self, Drag, Target};
 use crate::focus::{Focus, FocusEvent};
 use crate::machine::{reduce, Effect, Event, Key, Keyboard, Shot, State, Turn};
 use crate::model::{self, ModelConfig};
@@ -155,6 +156,12 @@ pub struct Daemon {
     keyboard: Keyboard,
     /// Whether the user is on the card or working elsewhere.
     focus: Focus,
+    /// The card or ball under a held left button.
+    drag: Option<Drag>,
+    /// The last press on the card, for double-clicks.
+    last_click: Option<(Instant, (f64, f64))>,
+    /// Where the user put the ball this session (its top-left).
+    ball_pin: Option<(f64, f64)>,
     /// The latest capture this conversation took, to place the ball by.
     last_shot: Option<Shot>,
 }
@@ -194,8 +201,10 @@ impl Daemon {
         let (tx, rx) = channel();
         let (wake_tx, wake_rx) = UnixStream::pair().map_err(|e| e.to_string())?;
         wake_rx.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let mut view = View::new(w, h);
+        view.pin_card(drag::load());
         Ok(Daemon {
-            view: View::new(w, h),
+            view,
             backend,
             state: State::idle(),
             source: None,
@@ -216,6 +225,9 @@ impl Daemon {
             ball: Ball::default(),
             keyboard: Keyboard::OnDemand,
             focus: Focus::Engaged,
+            drag: None,
+            last_click: None,
+            ball_pin: None,
             last_shot: None,
         })
     }
@@ -336,6 +348,31 @@ impl Daemon {
                 }
                 Ok(())
             }
+            Input::Motion { x, y } => {
+                let Some(d) = &mut self.drag else { return Ok(()) };
+                let boxed = match d.target {
+                    Target::Card => self.view.card_box(),
+                    Target::Ball => self.view.ball_box(),
+                };
+                let Some((_, size)) = boxed else { return Ok(()) };
+                match d.to((x, y), size, self.view.screen()) {
+                    Some(at) if d.target == Target::Card => self.view.pin_card(Some(at)),
+                    Some(at) => self.view.move_ball(at),
+                    None => return Ok(()),
+                }
+                self.dirty = true;
+                Ok(())
+            }
+            Input::Release => match self.drag.take() {
+                Some(d) if d.moved() && d.target == Target::Card => drag::save(self.view.card_box().map(|b| b.0)),
+                Some(d) if d.moved() => {
+                    self.ball_pin = self.view.ball_box().map(|b| b.0);
+                    Ok(())
+                }
+                // A click on the ball (not a drag) opens it.
+                Some(_) if self.view.ball_up() => self.open_ball(),
+                _ => Ok(()),
+            },
             Input::Scroll { dy } => {
                 if self.view.scroll_by(dy) {
                     self.dirty = true;
@@ -359,14 +396,20 @@ impl Daemon {
                     Ok(())
                 }
                 Ok(Press::Ball) => {
-                    // Back to the card with the current progress; Escape stops again.
-                    self.ball.open();
-                    self.view.expand();
-                    self.show()?;
-                    self.dirty = true;
+                    // Opens on release unless it becomes a drag.
+                    self.drag = self.view.ball_box().map(|(at, _)| Drag::start(Target::Ball, (x, y), at));
                     Ok(())
                 }
                 Ok(Press::Card) => {
+                    let now = Instant::now();
+                    if drag::double_click(self.last_click.take(), now, (x, y)) {
+                        // Double-click: back to where cards open by themselves.
+                        self.view.pin_card(None);
+                        drag::save(None)?;
+                    } else {
+                        self.last_click = Some((now, (x, y)));
+                        self.drag = self.view.card_box().map(|(at, _)| Drag::start(Target::Card, (x, y), at));
+                    }
                     // Clicked back in from elsewhere: take the keyboard again.
                     if !self.ball.collapsed() && self.state.on_screen() {
                         self.show()?;
@@ -647,6 +690,15 @@ impl Daemon {
         });
     }
 
+    /// Back to the card with the current progress; Escape stops again.
+    fn open_ball(&mut self) -> Result<(), String> {
+        self.ball.open();
+        self.view.expand();
+        self.show()?;
+        self.dirty = true;
+        Ok(())
+    }
+
     fn engage(&mut self, event: FocusEvent) -> &mut Self {
         self.focus = self.focus.on(event);
         self.view.set_dimmed(self.focus.dimmed());
@@ -694,7 +746,10 @@ impl Daemon {
                     })
                 }
             };
-            let to = corner.square(f64::from(w), f64::from(h), self.opts.ball.diameter(), ball::INSET);
+            let mut to = corner.square(f64::from(w), f64::from(h), self.opts.ball.diameter(), ball::INSET);
+            if let Some((x, y)) = self.ball_pin {
+                (to.x, to.y) = (x, y);
+            }
             // Collapsing while hidden (acting): it reappears in place.
             self.view.collapse(to, self.ball.orb(), self.opts.ball.size, shown);
             if shown {

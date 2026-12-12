@@ -10,6 +10,7 @@ pub mod anchors;
 pub mod backend;
 pub mod ball;
 pub mod daemon;
+pub mod drag;
 pub mod edit;
 pub mod errors;
 pub mod exec;

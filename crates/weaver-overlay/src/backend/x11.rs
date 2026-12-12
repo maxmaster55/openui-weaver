@@ -213,7 +213,12 @@ impl X11 {
                 .colormap(cmap)
                 .override_redirect(1)
                 .event_mask(
-                    EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE,
+                    EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::BUTTON1_MOTION
+                        | EventMask::KEY_PRESS
+                        | EventMask::PROPERTY_CHANGE
+                        | EventMask::FOCUS_CHANGE,
                 ),
         )
         .map_err(|e| err("create window")(e.to_string()))?;
@@ -613,6 +618,12 @@ impl Backend for X11 {
                     x: b.event_x as f64,
                     y: b.event_y as f64,
                 }),
+                // The press's implicit grab keeps these coming off the card.
+                Event::MotionNotify(m) => out.push(Input::Motion {
+                    x: m.event_x as f64,
+                    y: m.event_y as f64,
+                }),
+                Event::ButtonRelease(b) if b.detail == 1 => out.push(Input::Release),
                 Event::ButtonPress(b) if b.detail == 4 || b.detail == 5 => {
                     out.push(Input::Scroll { dy: if b.detail == 5 { 60.0 } else { -60.0 } })
                 }

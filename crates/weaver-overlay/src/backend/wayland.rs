@@ -722,7 +722,10 @@ impl Dispatch<WlPointer, ()> for St {
                 surface_x,
                 surface_y,
                 ..
-            } => st.pointer = (surface_x, surface_y),
+            } => {
+                st.pointer = (surface_x, surface_y);
+                st.input.push(Input::Motion { x: surface_x, y: surface_y });
+            }
             wl_pointer::Event::Button {
                 button: BTN_LEFT,
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
@@ -731,6 +734,11 @@ impl Dispatch<WlPointer, ()> for St {
                 x: st.pointer.0,
                 y: st.pointer.1,
             }),
+            wl_pointer::Event::Button {
+                button: BTN_LEFT,
+                state: WEnum::Value(wl_pointer::ButtonState::Released),
+                ..
+            } => st.input.push(Input::Release),
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 value,

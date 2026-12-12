@@ -23,6 +23,13 @@ pub enum Input {
         x: f64,
         y: f64,
     },
+    /// The pointer moved over the overlay (or anywhere, mid-drag).
+    Motion {
+        x: f64,
+        y: f64,
+    },
+    /// The left button went up.
+    Release,
     /// Mouse wheel over the overlay, in pixels (down is positive).
     Scroll {
         dy: f64,
