@@ -26,6 +26,8 @@ use crate::machine::Permit;
 use crate::library::{library, ANCHORS};
 use crate::machine::Shot;
 
+/// The card's opacity while the user works elsewhere.
+pub const DIMMED: f64 = 0.6;
 /// Compact width of the panel (prompt, short answers, permits), in screen pixels.
 pub const CARD_W: f64 = 440.0;
 /// The widest a rich answer gets; never more than [`WIDE_SHARE`] of the screen.
@@ -295,6 +297,8 @@ pub struct View {
     backdrop: Option<Shot>,
     anchors: Vec<Drawn>,
     opacity: Animated<f64>,
+    /// 1, or [`DIMMED`] while the user works elsewhere.
+    dim: Animated<f64>,
     clock: f64,
     /// The overlay's own frame, kept between presents.
     frame: Pixmap,
@@ -385,6 +389,7 @@ impl View {
             backdrop: None,
             anchors: Vec::new(),
             opacity: Animated::resting(1.0, motion::ui()),
+            dim: Animated::resting(1.0, motion::ui()),
             clock: 0.0,
             frame: Pixmap::new(width, height).expect("screen size is non-zero"),
             drawn: None,
@@ -635,6 +640,11 @@ impl View {
         self.opacity.set_target(0.0);
     }
 
+    /// Step the card back (or forward again) while the user works elsewhere.
+    pub fn set_dimmed(&mut self, dimmed: bool) {
+        self.dim.set_target(if dimmed { DIMMED } else { 1.0 });
+    }
+
     /// True once a fade-out has finished.
     pub fn faded_out(&self) -> bool {
         self.opacity.target() == 0.0 && self.opacity.value() <= 0.01
@@ -642,7 +652,7 @@ impl View {
 
     /// Jump every animation to its end (headless stills, reduced motion).
     pub fn settle(&mut self) {
-        for a in [&mut self.card_h, &mut self.card_w, &mut self.card_alpha, &mut self.light, &mut self.opacity] {
+        for a in [&mut self.card_h, &mut self.card_w, &mut self.card_alpha, &mut self.light, &mut self.opacity, &mut self.dim] {
             *a = Animated::resting(a.target(), a.config());
         }
         for d in &mut self.anchors {
@@ -692,6 +702,7 @@ impl View {
             }
         }
         moving |= self.opacity.advance(dt);
+        moving |= self.dim.advance(dt);
         for d in &mut self.anchors {
             if self.clock >= d.delay {
                 moving |= d.progress.advance(dt);
@@ -847,7 +858,7 @@ impl View {
     /// element carries the overall opacity itself, so no screen-sized layer
     /// is needed.
     pub fn draw(&mut self, target: &mut PixmapMut<'_>) -> Result<(), String> {
-        let opacity = self.opacity.value().clamp(0.0, 1.0) as f32;
+        let opacity = (self.opacity.value() * self.dim.value()).clamp(0.0, 1.0) as f32;
         if opacity <= 0.0 {
             return Ok(());
         }

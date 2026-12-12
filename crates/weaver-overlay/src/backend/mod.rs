@@ -29,6 +29,9 @@ pub enum Input {
     },
     /// The backend's own global hotkey (X11 only).
     Hotkey,
+    /// The user clicked outside the card or the desktop focused another
+    /// window: they are working elsewhere.
+    Elsewhere,
 }
 
 /// What a backend can cheaply tell about the desktop, in screen pixels.

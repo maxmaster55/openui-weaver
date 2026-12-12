@@ -9,12 +9,13 @@ use resvg::tiny_skia::Pixmap;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, MapState, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+    Atom, AtomEnum, ChangeWindowAttributesAux, InputFocus, ClipOrdering, MapState, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
     CreateWindowAux, EventMask, GrabMode, GrabStatus, ImageFormat, Keycode, ModMask, PropMode,
     Rectangle, SelectionNotifyEvent, SelectionRequestEvent, StackMode, VisualClass, Window, WindowClass,
     KEY_PRESS_EVENT, KEY_RELEASE_EVENT, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
     SELECTION_NOTIFY_EVENT,
 };
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::ConnectionExt as _;
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
@@ -89,6 +90,8 @@ pub struct X11 {
     escape: Keycode,
     mapped: bool,
     grabbed_keyboard: bool,
+    /// The shape's input region: clicks elsewhere are the user working elsewhere.
+    input: Vec<Rect>,
     grabbed_escape: bool,
     max_request: usize,
     atom_clipboard: Atom,
@@ -209,7 +212,9 @@ impl X11 {
                 .border_pixel(0)
                 .colormap(cmap)
                 .override_redirect(1)
-                .event_mask(EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::PROPERTY_CHANGE),
+                .event_mask(
+                    EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE,
+                ),
         )
         .map_err(|e| err("create window")(e.to_string()))?;
         conn.change_property8(
@@ -285,6 +290,24 @@ impl X11 {
         if !xkb_ok {
             return Err("X11: the XKEYBOARD extension is missing, so the prompt can't follow the keyboard layout".into());
         }
+        // XI 2.2 raw clicks reach us whatever window (or grab) gets them: how
+        // a click outside the card is noticed while it passes through.
+        let xi = conn
+            .xinput_xi_query_version(2, 2)
+            .map_err(|e| err("XInput2")(e.to_string()))?
+            .reply()
+            .map_err(|e| err("XInput2")(e.to_string()))?;
+        if (xi.major_version, xi.minor_version) < (2, 2) {
+            return Err("X11: XInput 2.2 is missing, so the overlay can't tell when you click elsewhere".into());
+        }
+        conn.xinput_xi_select_events(
+            root,
+            &[xinput::EventMask {
+                deviceid: xinput::Device::ALL_MASTER.into(),
+                mask: vec![xinput::XIEventMask::RAW_BUTTON_PRESS],
+            }],
+        )
+        .map_err(|e| err("XInput2 select")(e.to_string()))?;
         conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE))
             .map_err(|e| err("watch the keyboard layout")(e.to_string()))?;
 
@@ -304,6 +327,7 @@ impl X11 {
             escape,
             mapped: false,
             grabbed_keyboard: false,
+            input: Vec::new(),
             grabbed_escape: false,
             atom_clipboard,
             atom_primary,
@@ -360,6 +384,7 @@ impl X11 {
     }
 
     fn set_input(&mut self, rects: &[Rect]) -> Result<(), String> {
+        self.input = rects.to_vec();
         let rects: Vec<Rectangle> = rects
             .iter()
             .filter_map(|r| clamp_damage(*r, self.width, self.height))
@@ -382,6 +407,27 @@ impl X11 {
             )
             .map_err(|e| err("set input region")(e.to_string()))?;
         Ok(())
+    }
+
+    fn pointer_outside_input(&self) -> Result<bool, String> {
+        let p = self
+            .conn
+            .query_pointer(self.root)
+            .map_err(|e| err("query pointer")(e.to_string()))?
+            .reply()
+            .map_err(|e| err("query pointer")(e.to_string()))?;
+        let (x, y) = (f64::from(p.root_x), f64::from(p.root_y));
+        Ok(!self.input.iter().any(|r| r.contains(x, y)))
+    }
+
+    fn focus_owner(&self) -> Result<Window, String> {
+        Ok(self
+            .conn
+            .get_input_focus()
+            .map_err(|e| err("read focus")(e.to_string()))?
+            .reply()
+            .map_err(|e| err("read focus")(e.to_string()))?
+            .focus)
     }
 
     /// Compile the keymap the session uses (`_XKB_RULES_NAMES`, kept
@@ -437,6 +483,10 @@ impl X11 {
                         .map_err(|e| err("grab keyboard")(e.to_string()))?
                         .status;
                     if status == GrabStatus::SUCCESS {
+                        // Real focus too, so the desktop agrees where keys go.
+                        self.conn
+                            .set_input_focus(InputFocus::POINTER_ROOT, self.win, CURRENT_TIME)
+                            .map_err(|e| err("focus")(e.to_string()))?;
                         self.grabbed_keyboard = true;
                         return Ok(());
                     }
@@ -450,6 +500,13 @@ impl X11 {
                     .ungrab_keyboard(CURRENT_TIME)
                     .map_err(|e| err("ungrab keyboard")(e.to_string()))?;
                 self.grabbed_keyboard = false;
+                // Without a window manager to move it, hand focus back to
+                // whatever is under the pointer.
+                if self.focus_owner()? == self.win {
+                    self.conn
+                        .set_input_focus(InputFocus::POINTER_ROOT, InputFocus::POINTER_ROOT, CURRENT_TIME)
+                        .map_err(|e| err("unfocus")(e.to_string()))?;
+                }
                 Ok(())
             }
             _ => Ok(()),
@@ -535,6 +592,18 @@ impl Backend for X11 {
                     self.xkb.update(state & 0xff, 0, 0, (state >> 13) & 3);
                     if let Some(key) = self.xkb.key(u32::from(k.detail)) {
                         out.push(Input::Key(key));
+                    }
+                }
+                // Buttons 1-3 outside the card's input region: working elsewhere.
+                Event::XinputRawButtonPress(b) if self.mapped && (1..=3).contains(&b.detail) => {
+                    if self.pointer_outside_input()? {
+                        out.push(Input::Elsewhere);
+                    }
+                }
+                // Alt+Tab and the like: the desktop focused another window.
+                Event::FocusOut(f) if f.event == self.win && self.grabbed_keyboard => {
+                    if self.focus_owner()? != self.win {
+                        out.push(Input::Elsewhere);
                     }
                 }
                 Event::PropertyNotify(p) if p.window == self.root && p.atom == self.atom_xkb_names => {

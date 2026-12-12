@@ -20,6 +20,7 @@ use crate::actions::{self, PcAction};
 use crate::anchors::{Anchor, AnchorShape, Point, Rect};
 use crate::backend::{self, Backend, Input, Trigger};
 use crate::ball::{self, Activity, Ball, BallOptions, Scene};
+use crate::focus::{Focus, FocusEvent};
 use crate::machine::{reduce, Effect, Event, Key, Keyboard, Shot, State, Turn};
 use crate::model::{self, ModelConfig};
 use crate::source::UiSource;
@@ -152,6 +153,8 @@ pub struct Daemon {
     ball: Ball,
     /// The keyboard the state machine last asked for (the ball overrides it).
     keyboard: Keyboard,
+    /// Whether the user is on the card or working elsewhere.
+    focus: Focus,
     /// The latest capture this conversation took, to place the ball by.
     last_shot: Option<Shot>,
 }
@@ -212,6 +215,7 @@ impl Daemon {
             shown_reply: None,
             ball: Ball::default(),
             keyboard: Keyboard::OnDemand,
+            focus: Focus::Engaged,
             last_shot: None,
         })
     }
@@ -303,7 +307,7 @@ impl Daemon {
 
     fn on_request(&mut self, req: Request) -> Result<(), String> {
         match req {
-            Request::Ask(question) => self.event(Event::Trigger {
+            Request::Ask(question) => self.engage(FocusEvent::Hotkey).event(Event::Trigger {
                 question,
                 now: Instant::now(),
             }),
@@ -317,18 +321,34 @@ impl Daemon {
 
     fn on_input(&mut self, input: Input) -> Result<(), String> {
         match input {
-            Input::Hotkey => self.event(Event::Trigger {
+            Input::Hotkey => self.engage(FocusEvent::Hotkey).event(Event::Trigger {
                 question: None,
                 now: Instant::now(),
             }),
+            // Keys only count while the card has the user's attention.
+            Input::Key(_) if self.focus == Focus::Away => Ok(()),
             Input::Key(k) => self.event(Event::Key(k)),
+            Input::Elsewhere if self.focus == Focus::Away => Ok(()),
+            Input::Elsewhere => {
+                self.engage(FocusEvent::Elsewhere);
+                if self.state.on_screen() {
+                    self.backend.show(Keyboard::Passive)?;
+                }
+                Ok(())
+            }
             Input::Scroll { dy } => {
                 if self.view.scroll_by(dy) {
                     self.dirty = true;
                 }
                 Ok(())
             }
-            Input::Press { x, y } => match self.view.press_at(x, y) {
+            Input::Press { x, y } => match self.view.press_at(x, y).inspect(|p| {
+                // Any click on the card (or the orb) brings the keyboard back.
+                if !matches!(p, Press::Outside) {
+                    self.focus = self.focus.on(FocusEvent::CardClicked);
+                    self.view.set_dimmed(false);
+                }
+            }) {
                 Ok(Press::ToAssistant(message)) => self.event(Event::Pressed { message }),
                 Ok(Press::Act(action)) => self.event(Event::Requested(action)),
                 Ok(Press::Permit(p)) => self.event(Event::Permit(p)),
@@ -342,11 +362,19 @@ impl Daemon {
                     // Back to the card with the current progress; Escape stops again.
                     self.ball.open();
                     self.view.expand();
-                    self.backend.show(self.keyboard)?;
+                    self.show()?;
                     self.dirty = true;
                     Ok(())
                 }
-                Ok(Press::Card | Press::Outside) => {
+                Ok(Press::Card) => {
+                    // Clicked back in from elsewhere: take the keyboard again.
+                    if !self.ball.collapsed() && self.state.on_screen() {
+                        self.show()?;
+                    }
+                    self.dirty = true;
+                    Ok(())
+                }
+                Ok(Press::Outside) => {
                     self.dirty = true;
                     Ok(())
                 }
@@ -490,7 +518,7 @@ impl Daemon {
                 self.keyboard = keyboard;
                 // Back from acting with the ball up: it reappears in its corner.
                 let ball = self.ball.collapsed() && matches!(self.activity(), Activity::Busy(_));
-                self.backend.show(if ball { Keyboard::Passive } else { keyboard })?;
+                self.backend.show(if ball { Keyboard::Passive } else { self.focus.keyboard(keyboard) })?;
                 self.dirty = true;
                 Ok(None)
             }
@@ -619,6 +647,18 @@ impl Daemon {
         });
     }
 
+    fn engage(&mut self, event: FocusEvent) -> &mut Self {
+        self.focus = self.focus.on(event);
+        self.view.set_dimmed(self.focus.dimmed());
+        self.dirty = true;
+        self
+    }
+
+    /// Show the card with the keyboard the state machine and focus allow.
+    fn show(&mut self) -> Result<(), String> {
+        self.backend.show(self.focus.keyboard(self.keyboard))
+    }
+
     fn activity(&self) -> Activity {
         let drawn = self.view.card() == &Card::Reply || self.view.anchor_count() > 0;
         ball::activity(&self.state, drawn)
@@ -664,7 +704,7 @@ impl Daemon {
         } else if !now && was {
             self.view.expand();
             if shown {
-                self.backend.show(self.keyboard)?;
+                self.show()?;
             }
             self.dirty = true;
         }

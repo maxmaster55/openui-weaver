@@ -13,6 +13,7 @@ pub mod daemon;
 pub mod edit;
 pub mod errors;
 pub mod exec;
+pub mod focus;
 pub mod headless;
 pub mod library;
 pub mod machine;
