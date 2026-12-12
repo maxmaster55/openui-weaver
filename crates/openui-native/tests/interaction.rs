@@ -115,6 +115,8 @@ fn every_component_in_the_table_is_drawn_not_reported_unsupported() {
         let frag = match c.name {
             // Item types only appear inside their parents; their parents' goldens cover them.
             "StepsItem" | "TabItem" | "FormControl" | "SelectItem" | "CheckBoxItem" | "RadioItem" | "SwitchItem" | "Series" | "Col" | "AccordionItem" | "ListItem" | "ChipItem" | "OptionCard" => continue,
+            // Canvas shapes appear inside a Canvas, in the canvas case.
+            "Rect" | "Circle" | "Line" | "Path" | "TextAt" | "Arc" => continue,
             _ => c.name,
         };
         let src = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cases"))
@@ -176,4 +178,60 @@ fn card_takes_stack_flex_props() {
 fn select_takes_a_size_after_value() {
     clean(r#"root = Stack([Select("plan", [SelectItem("free", "Free")], "Pick one", null, null, "large")])"#);
     clean(r#"root = Stack([Icon("house", "home", 20), TagBlock([Tag("a")], "lg"), Callout("info", "T", "D", true)])"#);
+}
+
+const DIAL: &str = r#"$r = 20
+root = Stack([Slider("r", "continuous", 10, 60, 1, null, "Radius", null, $r), Toggle("ring", "Ring", $ring), Canvas([Circle(50, 50, $r, "accent"), TextAt(50, 95, "r=" + $r)], 100, 100)])"#;
+
+fn circle_r(s: &Surface) -> String {
+    let text = format!("{:?}", s.runtime().tree());
+    let i = text.find("type_name: \"Circle\"").expect("a circle");
+    let r = &text[i..];
+    let r = &r[r.find("(\"r\", Num(").expect("r prop") + 10..];
+    r[..r.find(')').expect("close")].to_string()
+}
+
+#[test]
+fn canvas_props_evaluate_over_vars() {
+    let result = parse(DIAL, library());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let s = surface(DIAL, false);
+    assert_eq!(circle_r(&s), "20.0");
+    assert!(format!("{:?}", s.runtime().tree()).contains("r=20"));
+    assert!(!s.animated(), "no $t: nothing ticks");
+}
+
+#[test]
+fn dragging_a_slider_updates_its_var_and_the_canvas_live() {
+    let mut s = surface(DIAL, false);
+    let (_, track) = s.hits().into_iter().find(|(h, _)| matches!(h, Hit::Slide { .. })).expect("slider");
+    s.press(track.x + 1.0, track.y + track.height / 2.0);
+    assert_eq!(s.runtime().get("$r"), Value::Num(10.0), "a number $var stays a number");
+    assert!(s.drag(track.x + track.width, 0.0), "dragging to the end changes it");
+    assert_eq!(s.runtime().get("$r"), Value::Num(60.0));
+    assert_eq!(circle_r(&s), "60.0");
+    assert!(!s.drag(track.x + track.width + 50.0, 0.0), "clamped: no change, no redraw");
+    s.release();
+    assert!(!s.drag(track.x, 0.0), "released: moving does nothing");
+    assert_eq!(s.state(), vec![("$r".to_string(), Value::Num(10.0)), ("$r".to_string(), Value::Num(60.0))]);
+    let (x, y) = centre(&s, |h| matches!(h, Hit::Toggle { .. }));
+    s.press(x, y);
+    assert_eq!(s.runtime().get("$ring"), Value::Bool(true));
+    s.press(x, y);
+    assert_eq!(s.runtime().get("$ring"), Value::Bool(false));
+}
+
+#[test]
+fn only_t_keeps_frames_coming() {
+    let mut idle = surface(DIAL, true);
+    idle.settle();
+    assert!(!idle.advance(0.016), "static: no redraws");
+    let spin = r#"root = Stack([Canvas([Arc(50, 50, 40, 0, $t * 90, "accent", 6)], 100, 100)])"#;
+    let mut s = surface(spin, true);
+    assert!(s.animated());
+    s.settle();
+    assert!(s.advance(0.5), "$t: every frame redraws");
+    assert!(s.advance(0.5));
+    assert_eq!(s.runtime().get("$t"), Value::Num(1.0));
+    assert!(format!("{:?}", s.runtime().tree()).contains("Num(90.0)"));
 }

@@ -46,8 +46,10 @@ const fn opt(name: &'static str, ty: Ty) -> Param {
     Param { name, ty, required: false }
 }
 
-const CONTENT: &str = "(CardHeader | TextContent | MarkDownRenderer | Callout | TextCallout | CodeBlock | InlineHeader | Steps | Accordion | ListBlock | Buttons | Button | IconButton | Stack | Table | Tabs | Form | BarChart | LineChart | AreaChart | HorizontalBarChart | PieChart | RadialChart | SingleStackedBarChart | Image | ImageBlock | ImageGallery | ImageText | ImageTextLarge | Separator | Tag | TagBlock | Icon | Label | Text | BoldText | IconText | MetricIndicatorInline | MetricIndicatorWithStrikethrough)";
+const CONTENT: &str = "(CardHeader | TextContent | MarkDownRenderer | Callout | TextCallout | CodeBlock | InlineHeader | Steps | Accordion | ListBlock | Buttons | Button | IconButton | Stack | Table | Tabs | Form | BarChart | LineChart | AreaChart | HorizontalBarChart | PieChart | RadialChart | SingleStackedBarChart | Image | ImageBlock | ImageGallery | ImageText | ImageTextLarge | Separator | Tag | TagBlock | Icon | Label | Text | BoldText | IconText | MetricIndicatorInline | MetricIndicatorWithStrikethrough | Canvas | Slider | Toggle)";
 const SIZES: Ty = Ty::Enum(&["small", "default", "large", "small-heavy", "large-heavy"]);
+/// Canvas primitives. Colours: a CSS colour or a token (accent, text, muted, surface, chart1..chart6).
+const SHAPES: &str = "(Rect | Circle | Line | Path | TextAt | Arc)";
 const RULES: Param = opt("rules", Ty::Obj);
 
 pub const COMPONENTS: &[Component] = &[
@@ -245,6 +247,58 @@ pub const COMPONENTS: &[Component] = &[
             opt("value", Ty::Bind("number[]")),
         ],
         description: "A range slider",
+    },
+    Component {
+        name: "Toggle",
+        params: &[req("name", Ty::Str), req("label", Ty::Str), opt("value", Ty::Bind("boolean"))],
+        description: "One on/off switch; bind it to a $var",
+    },
+    Component {
+        name: "Canvas",
+        params: &[
+            req("shapes", Ty::List(SHAPES)),
+            req("width", Ty::Num),
+            req("height", Ty::Num),
+        ],
+        description: "A drawing scaled to fit; shape props may use $vars and $t (seconds since shown) to animate",
+    },
+    Component {
+        name: "Rect",
+        params: &[req("x", Ty::Num), req("y", Ty::Num), req("w", Ty::Num), req("h", Ty::Num), opt("fill", Ty::Str), opt("radius", Ty::Num)],
+        description: "Canvas rectangle",
+    },
+    Component {
+        name: "Circle",
+        params: &[req("cx", Ty::Num), req("cy", Ty::Num), req("r", Ty::Num), opt("fill", Ty::Str)],
+        description: "Canvas circle",
+    },
+    Component {
+        name: "Line",
+        params: &[req("x1", Ty::Num), req("y1", Ty::Num), req("x2", Ty::Num), req("y2", Ty::Num), opt("stroke", Ty::Str), opt("width", Ty::Num)],
+        description: "Canvas line, round caps",
+    },
+    Component {
+        name: "Path",
+        params: &[req("d", Ty::Str), opt("fill", Ty::Str), opt("stroke", Ty::Str), opt("width", Ty::Num)],
+        description: "Canvas SVG path data",
+    },
+    Component {
+        name: "TextAt",
+        params: &[req("x", Ty::Num), req("y", Ty::Num), req("text", Ty::Str), opt("size", Ty::Num), opt("fill", Ty::Str)],
+        description: "Canvas text, centred on x, baseline at y",
+    },
+    Component {
+        name: "Arc",
+        params: &[
+            req("cx", Ty::Num),
+            req("cy", Ty::Num),
+            req("r", Ty::Num),
+            req("start", Ty::Num),
+            req("end", Ty::Num),
+            opt("stroke", Ty::Str),
+            opt("width", Ty::Num),
+        ],
+        description: "Canvas arc; degrees clockwise from 12 o'clock",
     },
     Component {
         name: "BarChart",

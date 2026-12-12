@@ -3,6 +3,7 @@
 //! weaver-charts, weaver-icons, weave-motion), into a tiny-skia pixmap.
 
 mod build;
+mod canvas;
 pub mod library;
 pub mod motion;
 mod node;

@@ -95,6 +95,21 @@ Secrets (`kind: "secret"`) never reach the model:
 - Permission cards show handles as `••••`. Secrets are dropped (zeroed) as soon as the task ends.
 - Preview with `render --card secret|ask|choice|sudo`.
 
+## Canvas and shared state
+
+A widget's components share its `$vars` and update live:
+
+- `Slider(…, $r)` binds two ways. Dragging writes `$r`; a plain-number `$var` stays a number.
+- `Toggle(name, label, $on)` is a pill switch bound to a boolean.
+- `Canvas(shapes, width, height)` draws `Rect`, `Circle`, `Line`, `Path`, `TextAt` and `Arc`.
+  - It is scaled to the card's width.
+  - Any prop may be an expression over `$vars` and `$t`, the seconds since the widget appeared.
+  - Colours are CSS colours or tokens (`accent`, `text`, `muted`, `surface`, `elevated`, `chart1`…`chart6`).
+  - Path data and colours are checked, so a value cannot break out of the SVG.
+
+Only a reply that reads `$t` ticks every frame (`Surface::animated`). Otherwise frames come only from input or state changes.
+Example: `crates/openui-native/tests/cases/canvas.oui` (golden `tests/golden/canvas.png`).
+
 ## Where it runs
 
 | Desktop | Status | Notes |

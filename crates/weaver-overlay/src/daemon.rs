@@ -353,7 +353,11 @@ impl Daemon {
                 Ok(())
             }
             Input::Motion { x, y } => {
-                let Some(d) = &mut self.drag else { return Ok(()) };
+                let Some(d) = &mut self.drag else {
+                    // A slider being dragged updates its $var live.
+                    self.dirty |= self.view.drag_panel(x, y);
+                    return Ok(());
+                };
                 let boxed = match d.target {
                     Target::Card => self.view.card_box(),
                     Target::Ball => self.view.ball_box(),
@@ -367,16 +371,19 @@ impl Daemon {
                 self.dirty = true;
                 Ok(())
             }
-            Input::Release => match self.drag.take() {
-                Some(d) if d.moved() && d.target == Target::Card => drag::save(self.view.card_box().map(|b| b.0)),
-                Some(d) if d.moved() => {
-                    self.ball_pin = self.view.ball_box().map(|b| b.0);
-                    Ok(())
+            Input::Release => {
+                self.view.release_panel();
+                match self.drag.take() {
+                    Some(d) if d.moved() && d.target == Target::Card => drag::save(self.view.card_box().map(|b| b.0)),
+                    Some(d) if d.moved() => {
+                        self.ball_pin = self.view.ball_box().map(|b| b.0);
+                        Ok(())
+                    }
+                    // A click on the ball (not a drag) opens it.
+                    Some(_) if self.view.ball_up() => self.open_ball(),
+                    _ => Ok(()),
                 }
-                // A click on the ball (not a drag) opens it.
-                Some(_) if self.view.ball_up() => self.open_ball(),
-                _ => Ok(()),
-            },
+            }
             Input::Scroll { dy } => {
                 if self.view.scroll_by(dy) {
                     self.dirty = true;

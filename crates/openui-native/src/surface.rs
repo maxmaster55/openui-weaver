@@ -146,6 +146,16 @@ pub struct Surface {
     dirty: bool,
     /// Dark (0) to light (1) tokens; see [`crate::theme::with_light`].
     light: f64,
+    /// Seconds since shown, as `$t`; `None` when the reply never reads `$t`
+    /// (then nothing redraws until state changes).
+    clock: Option<f64>,
+    /// The slider being dragged and its track.
+    sliding: Option<(Field, f64, f64, f64, Rect)>,
+}
+
+/// The reply reads `$t`: the parser declares every `$name` it reads.
+fn timed(result: &ParseResult) -> bool {
+    result.state.iter().any(|(k, _)| k == "$t")
 }
 
 /// Unknown components always show; other issues only once the reply is complete,
@@ -168,6 +178,7 @@ impl Surface {
         fonts()?;
         let mut tools = tools;
         let issues = issues(&result);
+        let clock = timed(&result).then_some(0.0);
         let runtime = Runtime::mount(result, library, &[], tools.as_mut());
         let motion = animate.then(|| Motion {
             layout: AnimatedLayout::with_spring(motion::ui()),
@@ -191,7 +202,10 @@ impl Surface {
             raster: None,
             dirty: true,
             light: 0.0,
+            clock,
+            sliding: None,
         };
+        s.tick_clock();
         s.relayout();
         Ok(s)
     }
@@ -201,12 +215,14 @@ impl Surface {
     pub fn update(&mut self, result: ParseResult) {
         self.wake_caret();
         self.issues = issues(&result);
+        self.clock = timed(&result).then(|| self.clock.unwrap_or(0.0));
         self.runtime = Runtime::mount(result, self.library, &[], self.tools.as_mut());
         let edits = std::mem::take(&mut self.edits);
         for e in &edits {
             self.apply(e);
         }
         self.edits = edits;
+        self.tick_clock();
         self.relayout();
     }
 
@@ -341,9 +357,56 @@ impl Surface {
         }
     }
 
-    /// Steps the springs and the caret blink; true while anything still moves.
+    /// The reply animates with `$t`, so every frame redraws.
+    pub fn animated(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    /// Jump `$t` to `t` seconds (still renders, restored pins).
+    pub fn set_time(&mut self, t: f64) {
+        if self.clock.is_some() {
+            self.clock = Some(t);
+            self.tick_clock();
+            self.relayout();
+        }
+    }
+
+    fn tick_clock(&mut self) {
+        if let Some(t) = self.clock {
+            self.runtime.set("$t", Value::Num(t), self.tools.as_mut());
+        }
+    }
+
+    /// Every write the user made, in order: what a pinned widget saves.
+    pub fn state(&self) -> Vec<(String, Value)> {
+        self.edits
+            .iter()
+            .filter_map(|e| match e {
+                Edit::State { name, value } => Some((name.clone(), value.clone())),
+                Edit::Field { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Put back saved `$var` writes (a restored pin).
+    pub fn restore(&mut self, state: Vec<(String, Value)>) {
+        for (name, value) in state {
+            let edit = Edit::State { name, value };
+            self.apply(&edit);
+            self.edits.push(edit);
+        }
+        self.relayout();
+    }
+
+    /// Steps the springs, the caret blink and `$t`; true while anything still moves.
     pub fn advance(&mut self, dt: f64) -> bool {
-        let Some(m) = &mut self.motion else { return false };
+        if let Some(t) = &mut self.clock {
+            *t += dt;
+            self.tick_clock();
+            self.relayout();
+        }
+        let timed = self.clock.is_some();
+        let Some(m) = &mut self.motion else { return timed };
         let mut moving = m.layout.advance(dt);
         let before = caret_alpha(m.since_edit);
         m.since_edit += dt;
@@ -361,7 +424,7 @@ impl Surface {
         } else if moving || blinked {
             self.dirty = true;
         }
-        moving || counting || blinking
+        moving || counting || blinking || timed
     }
 
     /// Jump every spring to rest.
@@ -375,9 +438,40 @@ impl Surface {
         self.relayout();
     }
 
+    /// Set a slider from the pointer's x. A slider bound to a plain number
+    /// `$var` writes a number; otherwise OpenUI's `[v]`.
+    fn slide(&mut self, field: &Field, min: f64, max: f64, step: f64, r: Rect, x: f64) {
+        let frac = ((x - r.x - KNOB / 2.0) / (r.width - KNOB)).clamp(0.0, 1.0);
+        let raw = min + frac * (max - min);
+        let v = if step > 0.0 { (min + ((raw - min) / step).round() * step).min(max) } else { raw };
+        let value = match (&field.binding, self.value(field)) {
+            (Some(_), Value::Num(_)) => Value::Num(v),
+            _ => Value::Arr(vec![Value::Num(v)]),
+        };
+        if value != self.value(field) {
+            self.write(field, value);
+            self.relayout();
+        }
+    }
+
+    /// The pointer moved with the button down: drags a pressed slider.
+    /// True when something changed (redraw).
+    pub fn drag(&mut self, x: f64, _y: f64) -> bool {
+        let Some((field, min, max, step, r)) = self.sliding.clone() else { return false };
+        let before = self.edits.len();
+        self.slide(&field, min, max, step, r, x);
+        self.edits.len() != before
+    }
+
+    /// The button went up: a drag ends.
+    pub fn release(&mut self) {
+        self.sliding = None;
+    }
+
     /// A press at `(x, y)` (surface pixels): returns the conversation events it raised.
     pub fn press(&mut self, x: f64, y: f64) -> Vec<ActionEvent> {
         self.wake_caret();
+        self.sliding = None;
         let hit = self.placed.hit_at(x, y).map(|(h, r)| (h.clone(), r));
         self.focus = std::mem::take(&mut self.focus).reduce(&Event::Press(hit.as_ref().map(|(h, _)| h.clone())));
         let mut events = Vec::new();
@@ -386,6 +480,10 @@ impl Surface {
                 events = self.runtime.trigger(&label, form.as_deref(), &action, self.tools.as_mut());
             }
             Some((Hit::Choose { field, value }, _)) => self.write(&field, Value::Str(value)),
+            Some((Hit::Toggle { field, .. }, _)) if field.component == "Toggle" => {
+                let on = self.value(&field).truthy();
+                self.write(&field, Value::Bool(!on));
+            }
             Some((Hit::Toggle { field, item }, _)) => {
                 let mut map = match self.value(&field) {
                     Value::Obj(m) => m,
@@ -400,10 +498,8 @@ impl Surface {
                 self.write(&field, Value::Obj(map));
             }
             Some((Hit::Slide { field, min, max, step }, r)) => {
-                let frac = ((x - r.x - KNOB / 2.0) / (r.width - KNOB)).clamp(0.0, 1.0);
-                let raw = min + frac * (max - min);
-                let v = if step > 0.0 { (min + ((raw - min) / step).round() * step).min(max) } else { raw };
-                self.write(&field, Value::Arr(vec![Value::Num(v)]));
+                self.slide(&field, min, max, step, r, x);
+                self.sliding = Some((field, min, max, step, r));
             }
             Some((Hit::Tab { tabs, value }, _)) => {
                 self.tabs.insert(tabs, value);

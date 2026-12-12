@@ -181,8 +181,12 @@ impl Builder<'_> {
             "Tabs" => self.tabs(e, &key, w, form),
             "Form" => self.form(e, &key, w),
             "FormControl" => self.form_control(e, &key, w, form),
-            "Input" | "TextArea" | "Select" | "CheckBoxGroup" | "RadioGroup" | "SwitchGroup" | "Slider" => {
+            "Input" | "TextArea" | "Select" | "CheckBoxGroup" | "RadioGroup" | "SwitchGroup" | "Slider" | "Toggle" => {
                 self.field(e, &key, w, form)
+            }
+            "Canvas" => {
+                let (svg, h) = crate::canvas::draw(e, w);
+                Node::svg(svg, w, h)
             }
             "BarChart" | "LineChart" | "AreaChart" | "PieChart" | "RadialChart" => self.chart(e, &key, w),
             "HorizontalBarChart" => self.hbars(e, &key, w),
@@ -523,6 +527,7 @@ impl Builder<'_> {
             (Value::Null, _) => match e.type_name.as_str() {
                 "RadioGroup" => e.prop("defaultValue").cloned().unwrap_or(Value::Null),
                 "Slider" => e.prop("defaultValue").cloned().unwrap_or(Value::Arr(vec![Value::Num(n(e, "min").unwrap_or(0.0))])),
+                "Toggle" => Value::Bool(false),
                 _ => Value::Null,
             },
             (v, _) => v,
@@ -546,6 +551,7 @@ impl Builder<'_> {
             "CheckBoxGroup" | "SwitchGroup" => toggles(e, &field, &value, key, w),
             "RadioGroup" => radios(e, &field, &value, w),
             "Slider" => slider(e, field, &value, key, w),
+            "Toggle" => toggle(e, field, value.truthy(), key, w),
             other => unreachable!("{other} is not a field"),
         }
     }
@@ -816,10 +822,7 @@ fn toggles(e: &Element, field: &Field, value: &Value, key: &str, w: f64) -> Node
                 None => it.prop("defaultChecked").is_some_and(Value::truthy),
             };
             let control = if switch {
-                let knob = Node::boxed(Style::new().size(14.0, 14.0), Some(ON_ACCENT), None, RADIUS_FULL, Vec::new())
-                    .keyed(format!("{key}/{name}/knob"));
-                let (fill, stroke, justify) = if on { (ACCENT, None, Justify::End) } else { (ELEVATED, Some(BORDER_INTERACTIVE), Justify::Start) };
-                Node::boxed(Style::row().size(32.0, 18.0).padding(2.0).align(Align::Center).justify(justify), Some(fill), stroke, RADIUS_FULL, vec![knob])
+                self::switch(on, &format!("{key}/{name}"))
             } else if on {
                 Node::boxed(Style::row().size(16.0, 16.0).center(), Some(ACCENT), None, RADIUS_S, vec![icon("check", 12.0, ON_ACCENT)])
             } else {
@@ -833,6 +836,21 @@ fn toggles(e: &Element, field: &Field, value: &Value, key: &str, w: f64) -> Node
         })
         .collect();
     Node::group(Style::column().gap(SPACE_M), rows)
+}
+
+/// A switch drawn as a pill: knob right and accent fill when on.
+fn switch(on: bool, key: &str) -> Node {
+    let knob = Node::boxed(Style::new().size(14.0, 14.0), Some(ON_ACCENT), None, RADIUS_FULL, Vec::new()).keyed(format!("{key}/knob"));
+    let (fill, stroke, justify) = if on { (ACCENT, None, Justify::End) } else { (ELEVATED, Some(BORDER_INTERACTIVE), Justify::Start) };
+    Node::boxed(Style::row().size(32.0, 18.0).padding(2.0).align(Align::Center).justify(justify), Some(fill), stroke, RADIUS_FULL, vec![knob])
+}
+
+/// One labelled switch, two-way bound to a boolean `$var`.
+fn toggle(e: &Element, field: Field, on: bool, key: &str, w: f64) -> Node {
+    let words = item_words(s(e, "label"), None, w - 40.0);
+    let control = Node::group(Style::row().height(LABEL_SM.line()).align(Align::Center), vec![switch(on, key)]);
+    Node::group(Style::row().width(w).gap(SPACE_S).align(Align::Start), vec![words, control])
+        .hit(Hit::Toggle { field, item: String::new() })
 }
 
 fn radios(e: &Element, field: &Field, value: &Value, w: f64) -> Node {

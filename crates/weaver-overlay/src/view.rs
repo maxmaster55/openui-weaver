@@ -857,6 +857,20 @@ impl View {
         self.panel.as_ref().is_some_and(Surface::has_issues)
     }
 
+    /// The pointer moved with the button down: a pressed slider follows.
+    /// True when the panel changed.
+    pub fn drag_panel(&mut self, x: f64, y: f64) -> bool {
+        let (Some(card), Some(panel)) = (self.card_rect(), &mut self.panel) else { return false };
+        panel.drag(x - card.x, y - card.y + self.scroll)
+    }
+
+    /// The button went up over the panel.
+    pub fn release_panel(&mut self) {
+        if let Some(p) = &mut self.panel {
+            p.release();
+        }
+    }
+
     /// Press the panel at screen point `(x, y)`.
     pub fn press_at(&mut self, x: f64, y: f64) -> Result<Press, String> {
         if let Some(b) = self.ball.as_ref().filter(|b| b.up()) {
